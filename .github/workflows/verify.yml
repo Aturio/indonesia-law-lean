@@ -1,0 +1,37 @@
+name: Lean 4.36.0 Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install elan and Lean 4.36.0
+        run: |
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          "$HOME/.elan/bin/elan" toolchain install "$(cat lean-toolchain)"
+
+      - name: Build and verify axioms
+        run: |
+          set -euo pipefail
+          lake build 2>&1 | tee build.log
+          if grep -qE "sorryAx|declaration uses 'sorry'" build.log; then
+            echo "ERROR: sorryAx detected in Lean build output"
+            exit 1
+          fi
+          if grep -E "depends on axioms:" build.log | grep -vE "^[^[]*\[((propext|Classical\.choice|Quot\.sound)(, )?)+\]$"; then
+            echo "ERROR: non-standard axiom detected"
+            exit 1
+          fi
+          COUNT=$(grep -cE "does not depend on any axioms|depends on axioms:" build.log || true)
+          echo "Verified axiom reports: $COUNT"
+          test "$COUNT" -ge 44
+
+      - name: Run leanchecker kernel check
+        run: lake env leanchecker IndonesiaLaw

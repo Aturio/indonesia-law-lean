@@ -1,0 +1,12 @@
+; Pasal.id — SMT-LIB2 witness query: Pasal 3 lex mitior non-Pareto trade-off -> L4 abstention
+; Expected solver result: sat (old has longer prison, new has higher fine -> neither Pareto-dominates)
+(set-logic QF_LIA)
+(declare-const old_m Int)
+(declare-const old_f Int)
+(declare-const new_m Int)
+(declare-const new_f Int)
+(assert (and (> old_m 0) (> new_m 0) (> old_f 0) (> new_f 0)))
+(assert (< new_m old_m))
+(assert (> new_f old_f))
+(check-sat)
+(get-model)

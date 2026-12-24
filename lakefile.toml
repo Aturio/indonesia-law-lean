@@ -1,0 +1,6 @@
+name = "indonesia-law-lean"
+version = "0.1.0"
+defaultTargets = ["IndonesiaLaw"]
+
+[[lean_lib]]
+name = "IndonesiaLaw"
