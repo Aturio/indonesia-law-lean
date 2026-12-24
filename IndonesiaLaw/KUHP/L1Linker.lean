@@ -1,2298 +1,2305 @@
 /-
-  Pasal.id — KUHP L1 Structural Linker & UU 1/2026 Bill Linter Kernel (Lean 4.36.0)
-  Bommarito Level: L1_structural_linker (full provision-table & edge-graph verification)
+  Pasal.id — KUHP UltraL1 Structural Linker & UU 1/2026 Bill Linter Kernel (Lean 4.36.0)
+  Bommarito Level: L1_structural_linker (GMP Nat bitmasks + sorted O(V + E) merge-join)
 
   Trusted Computing Base (TCB):
-    - Deterministic Python extracts structural provision signatures (`ProvisionSig`) and
-      internal cross-reference edges (`RefEdge`) from L0-verified UU 1/2023 & UU 1/2026 texts.
-    - Lean 4.36.0's own kernel independently executes the 51-op UU 1/2026 patch algebra
-      (`lookupPost2026` + `applyPatchKeys`), validates ALL 661 enacted 2023 edges
-      over all 624 provisions, validates ALL 669 post-2026 edges
-      over all 623 patched provisions, scans all provisions for dangling Lampiran self-references,
-      and filters MK-invalidated cross-references — with STRICTLY ZERO AXIOMS.
+    - Deterministic Python extracts structural bitmask signatures (`ProvisionMask`) and
+      target-sorted cross-reference edges (`Edge`) from L0-verified UU 1/2023 & UU 1/2026 texts.
+    - Lean 4.36.0's own kernel executes the 51-op sorted patch algebra (`applyPatchSorted`),
+      validates ALL 661 enacted 2023 edges over all 624 provisions,
+      validates ALL 669 post-2026 edges over all 623 patched provisions, scans all
+      provisions for dangling Lampiran self-references, and filters MK-invalidated edges —
+      with STRICTLY ZERO AXIOMS (`decide +kernel`, zero `sorryAx`, zero `Lean.ofReduceBool`).
 -/
+
+namespace PasalKUHP.L1
 
 set_option maxRecDepth 4096
 set_option maxHeartbeats 800000
 
-namespace PasalKUHP.L1
+@[inline] def encodeKey (num suffix : Nat) (kind : Nat := 0) : Nat :=
+  kind * 1000000 + num * 64 + suffix
 
-structure PasalKey where
-  num : Nat
-  suffix : Nat -- 0 = none, 1 = A (e.g. Pasal 599A)
+structure ProvisionMask where
+  key : Nat
+  ayatMask : Nat
+  deletedAyatMask : Nat
+  wholeDeleted : Bool
+  fullHurufMask : Nat
+  ayatHurufs : List (Nat × Nat)
+  lampiranSelfRefs : Nat
   deriving Repr, DecidableEq
 
-def PasalKey.beq (a b : PasalKey) : Bool :=
-  (a.num == b.num) && (a.suffix == b.suffix)
-
-structure ProvisionSig where
-  key : PasalKey
-  ayats : List Nat
-  deletedAyats : List Nat
-  ayatHurufs : List (Nat × List Nat)
-  fullHurufs : List Nat
-  lampiranSelfRefs : List Nat -- Roman numeral: 3 = Lampiran III
+structure Edge where
+  src : Nat
+  tgt : Nat
+  tgtAyat : Nat
+  tgtHuruf : Nat
   deriving Repr, DecidableEq
 
-structure RefEdge where
-  src : PasalKey
-  tgt : PasalKey
-  tgtAyat : Nat  -- 0 = article-level reference
-  tgtHuruf : Nat -- 0 = none, 1 = a, 2 = b, ..., 26 = z, 27+ = aa..
+inductive EdgeStatus where
+  | valid | missingPasal | deletedPasal | missingAyat | deletedAyat | missingHuruf
   deriving Repr, DecidableEq
 
 inductive PatchOp where
-  | amend (p : ProvisionSig)
-  | insert (p : ProvisionSig)
-  | delete (key : PasalKey)
+  | amend (p : ProvisionMask)
+  | insert (p : ProvisionMask)
+  | delete (key : Nat)
   deriving Repr, DecidableEq
 
-inductive PatchKind where
-  | amend | insert | delete
-  deriving Repr, DecidableEq
+def PatchOp.key : PatchOp → Nat
+  | .amend p => p.key
+  | .insert p => p.key
+  | .delete k => k
 
-def memNat : Nat → List Nat → Bool
-  | _, [] => false
-  | x, y :: ys => (x == y) || memNat x ys
+def lookupAyatMask : Nat → List (Nat × Nat) → Nat
+  | _, [] => 0
+  | a, (k, m) :: rest =>
+      match Nat.beq a k with
+      | true => m
+      | false => lookupAyatMask a rest
 
-def memKey : PasalKey → List PasalKey → Bool
-  | _, [] => false
-  | x, y :: ys => PasalKey.beq x y || memKey x ys
+/-- Strictly zero-axiom fast GMP bit-test (avoids Nat.testBit/Nat.land propext). -/
+@[inline] def bitAt (mask idx : Nat) : Bool :=
+  Nat.beq ((mask.shiftRight idx) % 2) 1
 
-def lookupAyatHurufs : Nat → List (Nat × List Nat) → List Nat
-  | _, [] => []
-  | a, (k, hs) :: rest => if a == k then hs else lookupAyatHurufs a rest
+def checkEdgeAgainst (p : ProvisionMask) (e : Edge) : EdgeStatus :=
+  match p.wholeDeleted with
+  | true => .deletedPasal
+  | false =>
+      match Nat.blt 0 e.tgtAyat with
+      | true =>
+          match bitAt p.ayatMask e.tgtAyat with
+          | false => .missingAyat
+          | true =>
+              match bitAt p.deletedAyatMask e.tgtAyat with
+              | true => .deletedAyat
+              | false =>
+                  match Nat.blt 0 e.tgtHuruf with
+                  | true =>
+                      match bitAt (lookupAyatMask e.tgtAyat p.ayatHurufs) e.tgtHuruf with
+                      | true => .valid
+                      | false => .missingHuruf
+                  | false => .valid
+      | false =>
+          match Nat.blt 0 e.tgtHuruf with
+          | true =>
+              match bitAt p.fullHurufMask e.tgtHuruf with
+              | true => .valid
+              | false => .missingHuruf
+          | false => .valid
+
+-- Pure structural recursion + pure Bool match (zero WellFounded.fix, zero propext!).
+def markAllMissingGo : List Edge → List (Edge × EdgeStatus) → List (Edge × EdgeStatus)
+  | [], acc => acc
+  | e :: es, acc => markAllMissingGo es ((e, .missingPasal) :: acc)
+
+def pushIfInvalid (e : Edge) (st : EdgeStatus) (acc : List (Edge × EdgeStatus)) :
+    List (Edge × EdgeStatus) :=
+  match st with
+  | .valid => acc
+  | .missingPasal => (e, .missingPasal) :: acc
+  | .deletedPasal => (e, .deletedPasal) :: acc
+  | .missingAyat => (e, .missingAyat) :: acc
+  | .deletedAyat => (e, .deletedAyat) :: acc
+  | .missingHuruf => (e, .missingHuruf) :: acc
+
+def consumeEdgesFor (p : ProvisionMask) :
+    List Edge → List (Edge × EdgeStatus) → (List Edge × List (Edge × EdgeStatus))
+  | [], acc => ([], acc)
+  | e :: es, acc =>
+      match Nat.blt e.tgt p.key with
+      | true => consumeEdgesFor p es ((e, .missingPasal) :: acc)
+      | false =>
+          match Nat.beq e.tgt p.key with
+          | true => consumeEdgesFor p es (pushIfInvalid e (checkEdgeAgainst p e) acc)
+          | false => (e :: es, acc)
+
+def validateSortedJoinGo :
+    List ProvisionMask → List Edge → List (Edge × EdgeStatus) → List (Edge × EdgeStatus)
+  | [], [], acc => acc
+  | _ :: _, [], acc => acc
+  | [], e :: es, acc => markAllMissingGo (e :: es) acc
+  | p :: ps, e :: es, acc =>
+      let res := consumeEdgesFor p (e :: es) acc
+      validateSortedJoinGo ps res.1 res.2
+
+def validateSortedJoin (provs : List ProvisionMask) (edges : List Edge) :
+    List (Edge × EdgeStatus) :=
+  (validateSortedJoinGo provs edges []).reverse
+
+def flushProvsGo : List ProvisionMask → List ProvisionMask → List ProvisionMask
+  | [], acc => acc
+  | p :: ps, acc => flushProvsGo ps (p :: acc)
+
+def applyOpTail : PatchOp → List ProvisionMask → List ProvisionMask
+  | .insert p, acc => p :: acc
+  | .amend p, acc => p :: acc
+  | .delete _, acc => acc
+
+def advanceProvsBefore (op : PatchOp) :
+    List ProvisionMask → List ProvisionMask → (List ProvisionMask × List ProvisionMask)
+  | [], acc => ([], applyOpTail op acc)
+  | p :: ps, acc =>
+      let ok := op.key
+      match Nat.blt p.key ok with
+      | true => advanceProvsBefore op ps (p :: acc)
+      | false =>
+          match Nat.beq p.key ok with
+          | true => (ps, applyOpTail op acc)
+          | false => (p :: ps, applyOpTail op acc)
+
+def applyPatchSortedGo :
+    List PatchOp → List ProvisionMask → List ProvisionMask → List ProvisionMask
+  | [], ps, acc => (flushProvsGo ps acc).reverse
+  | op :: ops, ps, acc =>
+      let (rem, acc') := advanceProvsBefore op ps acc
+      applyPatchSortedGo ops rem acc'
+
+def applyPatchSorted (provs : List ProvisionMask) (ops : List PatchOp) :
+    List ProvisionMask :=
+  applyPatchSortedGo ops provs []
+
+def collectLampiranFaultsGo (statuteLampiranCount : Nat) :
+    List ProvisionMask → List (Nat × Nat) → List (Nat × Nat)
+  | [], acc => acc.reverse
+  | p :: ps, acc =>
+      match Nat.blt 0 statuteLampiranCount with
+      | true => []
+      | false =>
+          match Nat.blt 0 p.lampiranSelfRefs with
+          | true => collectLampiranFaultsGo statuteLampiranCount ps ((p.key, p.lampiranSelfRefs) :: acc)
+          | false => collectLampiranFaultsGo statuteLampiranCount ps acc
+
+def collectLampiranFaults (statuteLampiranCount : Nat) (provs : List ProvisionMask) :
+    List (Nat × Nat) :=
+  collectLampiranFaultsGo statuteLampiranCount provs []
+
+def pushIfNonSelf (e : Edge) (acc : List Edge) : List Edge :=
+  match Nat.beq e.src e.tgt with
+  | true => acc
+  | false => e :: acc
+
+def consumeMkEdgesFor (k : Nat) : List Edge → List Edge → (List Edge × List Edge)
+  | [], acc => ([], acc)
+  | e :: es, acc =>
+      match Nat.blt e.tgt k with
+      | true => consumeMkEdgesFor k es acc
+      | false =>
+          match Nat.beq e.tgt k with
+          | true => consumeMkEdgesFor k es (pushIfNonSelf e acc)
+          | false => (e :: es, acc)
+
+def findMkAffectedGo : List Nat → List Edge → List Edge → List Edge
+  | [], [], acc => acc.reverse
+  | _ :: _, [], acc => acc.reverse
+  | [], _ :: _, acc => acc.reverse
+  | k :: ks, e :: es, acc =>
+      let res := consumeMkEdgesFor k (e :: es) acc
+      findMkAffectedGo ks res.1 res.2
+
+def findMkAffected (mkKeys : List Nat) (edges : List Edge) : List Edge :=
+  findMkAffectedGo mkKeys edges []
+
+def isSortedProvs : List ProvisionMask → Bool
+  | [] => true
+  | [_] => true
+  | a :: b :: rest => Nat.blt a.key b.key && isSortedProvs (b :: rest)
+
+def isSortedEdges : List Edge → Bool
+  | [] => true
+  | [_] => true
+  | a :: b :: rest => Nat.ble a.tgt b.tgt && isSortedEdges (b :: rest)
+
+def hasKey : List ProvisionMask → Nat → Bool
+  | [], _ => false
+  | p :: ps, k => Nat.beq p.key k || hasKey ps k
 
 -- =============================================================================
--- L0-Extracted Structural Provision Tables: All 624 Enacted UU 1/2023 Articles
+-- L0-Extracted Bitmask Tables: All 624 Enacted UU 1/2023 Articles
 -- + All 51 Structural UU 1/2026 Pasal VII Patch Operations
 -- =============================================================================
 
-def lookup2023Bucket0 : Nat → Nat → Option ProvisionSig
-  | 1, 0 => some { key := { num := 1, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 2, 0 => some { key := { num := 2, suffix := 0 }, ayats := [1, 2, 3], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 3, 0 => some { key := { num := 3, suffix := 0 }, ayats := [1, 2, 3, 4, 5, 6, 7], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 4, 0 => some { key := { num := 4, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2, 3], lampiranSelfRefs := [] }
-  | 5, 0 => some { key := { num := 5, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2, 3, 4, 5, 6, 7, 8, 9], lampiranSelfRefs := [] }
-  | 6, 0 => some { key := { num := 6, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 7, 0 => some { key := { num := 7, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 8, 0 => some { key := { num := 8, suffix := 0 }, ayats := [1, 2, 3, 4, 5], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 9, 0 => some { key := { num := 9, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 10, 0 => some { key := { num := 10, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 11, 0 => some { key := { num := 11, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 12, 0 => some { key := { num := 12, suffix := 0 }, ayats := [1, 2, 3], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 13, 0 => some { key := { num := 13, suffix := 0 }, ayats := [1, 2, 3, 4, 5], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 14, 0 => some { key := { num := 14, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 15, 0 => some { key := { num := 15, suffix := 0 }, ayats := [1, 2, 3, 4, 5], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 16, 0 => some { key := { num := 16, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 17, 0 => some { key := { num := 17, suffix := 0 }, ayats := [1, 2, 3, 4, 5], deletedAyats := [], ayatHurufs := [(2, [1, 2])], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 18, 0 => some { key := { num := 18, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [(1, [1, 2])], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 19, 0 => some { key := { num := 19, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 20, 0 => some { key := { num := 20, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2, 3, 4], lampiranSelfRefs := [] }
-  | 21, 0 => some { key := { num := 21, suffix := 0 }, ayats := [1, 2, 3, 4, 5], deletedAyats := [], ayatHurufs := [(1, [1, 2])], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 22, 0 => some { key := { num := 22, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 23, 0 => some { key := { num := 23, suffix := 0 }, ayats := [1, 2, 3], deletedAyats := [], ayatHurufs := [(1, [1, 2])], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 24, 0 => some { key := { num := 24, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 25, 0 => some { key := { num := 25, suffix := 0 }, ayats := [1, 2, 3, 4], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 26, 0 => some { key := { num := 26, suffix := 0 }, ayats := [1, 2, 3], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 27, 0 => some { key := { num := 27, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 28, 0 => some { key := { num := 28, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 29, 0 => some { key := { num := 29, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [(1, [1, 2])], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 30, 0 => some { key := { num := 30, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 31, 0 => some { key := { num := 31, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 32, 0 => some { key := { num := 32, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 33, 0 => some { key := { num := 33, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 34, 0 => some { key := { num := 34, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 35, 0 => some { key := { num := 35, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 36, 0 => some { key := { num := 36, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 37, 0 => some { key := { num := 37, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 38, 0 => some { key := { num := 38, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 39, 0 => some { key := { num := 39, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 40, 0 => some { key := { num := 40, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 41, 0 => some { key := { num := 41, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 42, 0 => some { key := { num := 42, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 43, 0 => some { key := { num := 43, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 44, 0 => some { key := { num := 44, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 45, 0 => some { key := { num := 45, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 46, 0 => some { key := { num := 46, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 47, 0 => some { key := { num := 47, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 48, 0 => some { key := { num := 48, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2, 3, 4, 5], lampiranSelfRefs := [] }
-  | 49, 0 => some { key := { num := 49, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 50, 0 => some { key := { num := 50, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 51, 0 => some { key := { num := 51, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2, 3, 4], lampiranSelfRefs := [] }
-  | 52, 0 => some { key := { num := 52, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 53, 0 => some { key := { num := 53, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 54, 0 => some { key := { num := 54, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [(1, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])], fullHurufs := [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], lampiranSelfRefs := [] }
-  | 55, 0 => some { key := { num := 55, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 56, 0 => some { key := { num := 56, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], lampiranSelfRefs := [] }
-  | 57, 0 => some { key := { num := 57, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 58, 0 => some { key := { num := 58, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2, 3], lampiranSelfRefs := [] }
-  | 59, 0 => some { key := { num := 59, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 60, 0 => some { key := { num := 60, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 61, 0 => some { key := { num := 61, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 62, 0 => some { key := { num := 62, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 63, 0 => some { key := { num := 63, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | _, _ => none
-
-def lookup2023Bucket1 : Nat → Nat → Option ProvisionSig
-  | 64, 0 => some { key := { num := 64, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2, 3], lampiranSelfRefs := [] }
-  | 65, 0 => some { key := { num := 65, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [(1, [1, 2, 3, 4, 5])], fullHurufs := [1, 2, 3, 4, 5], lampiranSelfRefs := [] }
-  | 66, 0 => some { key := { num := 66, suffix := 0 }, ayats := [1, 2, 3, 4, 5], deletedAyats := [], ayatHurufs := [(1, [1, 2, 3, 4, 5, 6])], fullHurufs := [1, 2, 3, 4, 5, 6], lampiranSelfRefs := [] }
-  | 67, 0 => some { key := { num := 67, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 68, 0 => some { key := { num := 68, suffix := 0 }, ayats := [1, 2, 3, 4], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 69, 0 => some { key := { num := 69, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 70, 0 => some { key := { num := 70, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [(1, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]), (2, [1, 2, 3, 4])], fullHurufs := [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15], lampiranSelfRefs := [] }
-  | 71, 0 => some { key := { num := 71, suffix := 0 }, ayats := [1, 2, 3, 4], deletedAyats := [], ayatHurufs := [(2, [1, 2, 3])], fullHurufs := [1, 2, 3], lampiranSelfRefs := [] }
-  | 72, 0 => some { key := { num := 72, suffix := 0 }, ayats := [1, 2, 3, 4, 5], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 73, 0 => some { key := { num := 73, suffix := 0 }, ayats := [1, 2, 3, 4, 5], deletedAyats := [], ayatHurufs := [(1, [1, 2])], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 74, 0 => some { key := { num := 74, suffix := 0 }, ayats := [1, 2, 3], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 75, 0 => some { key := { num := 75, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 76, 0 => some { key := { num := 76, suffix := 0 }, ayats := [1, 2, 3, 4, 5, 6, 7], deletedAyats := [], ayatHurufs := [(3, [1, 2])], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 77, 0 => some { key := { num := 77, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 78, 0 => some { key := { num := 78, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 79, 0 => some { key := { num := 79, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [(1, [1, 2, 3, 4, 5, 6, 7, 8])], fullHurufs := [1, 2, 3, 4, 5, 6, 7, 8], lampiranSelfRefs := [] }
-  | 80, 0 => some { key := { num := 80, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 81, 0 => some { key := { num := 81, suffix := 0 }, ayats := [1, 2, 3], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 82, 0 => some { key := { num := 82, suffix := 0 }, ayats := [1, 2, 3, 4], deletedAyats := [], ayatHurufs := [(2, [1, 2, 3]), (4, [1, 2])], fullHurufs := [1, 2, 3], lampiranSelfRefs := [] }
-  | 83, 0 => some { key := { num := 83, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 84, 0 => some { key := { num := 84, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 85, 0 => some { key := { num := 85, suffix := 0 }, ayats := [1, 2, 3, 4, 5, 6, 7, 8, 9], deletedAyats := [], ayatHurufs := [(2, [1, 2, 3, 4, 5, 6, 7]), (7, [1, 2, 3]), (9, [1, 2, 3])], fullHurufs := [1, 2, 3, 4, 5, 6, 7], lampiranSelfRefs := [] }
-  | 86, 0 => some { key := { num := 86, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2, 3, 4, 5, 6, 7], lampiranSelfRefs := [] }
-  | 87, 0 => some { key := { num := 87, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2, 3], lampiranSelfRefs := [] }
-  | 88, 0 => some { key := { num := 88, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 89, 0 => some { key := { num := 89, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2, 3], lampiranSelfRefs := [] }
-  | 90, 0 => some { key := { num := 90, suffix := 0 }, ayats := [1, 2, 3], deletedAyats := [], ayatHurufs := [(1, [1, 2, 3])], fullHurufs := [1, 2, 3], lampiranSelfRefs := [] }
-  | 91, 0 => some { key := { num := 91, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2, 3, 4, 5, 6], lampiranSelfRefs := [] }
-  | 92, 0 => some { key := { num := 92, suffix := 0 }, ayats := [1, 2, 3], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 93, 0 => some { key := { num := 93, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 94, 0 => some { key := { num := 94, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 95, 0 => some { key := { num := 95, suffix := 0 }, ayats := [1, 2, 3, 4, 5], deletedAyats := [], ayatHurufs := [(2, [1, 2, 3])], fullHurufs := [1, 2, 3], lampiranSelfRefs := [] }
-  | 96, 0 => some { key := { num := 96, suffix := 0 }, ayats := [1, 2, 3, 4], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 97, 0 => some { key := { num := 97, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 98, 0 => some { key := { num := 98, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 99, 0 => some { key := { num := 99, suffix := 0 }, ayats := [1, 2, 3, 4], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 100, 0 => some { key := { num := 100, suffix := 0 }, ayats := [1, 2, 3, 4, 5, 6], deletedAyats := [], ayatHurufs := [(1, [1, 2])], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 101, 0 => some { key := { num := 101, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 102, 0 => some { key := { num := 102, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 103, 0 => some { key := { num := 103, suffix := 0 }, ayats := [1, 2, 3], deletedAyats := [], ayatHurufs := [(1, [1, 2, 3, 4, 5]), (2, [1, 2, 3, 4, 5])], fullHurufs := [1, 2, 3, 4, 5], lampiranSelfRefs := [] }
-  | 104, 0 => some { key := { num := 104, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 105, 0 => some { key := { num := 105, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [(1, [1, 2]), (2, [1, 2, 3])], fullHurufs := [1, 2, 3], lampiranSelfRefs := [] }
-  | 106, 0 => some { key := { num := 106, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [(1, [1, 2, 3])], fullHurufs := [1, 2, 3], lampiranSelfRefs := [] }
-  | 107, 0 => some { key := { num := 107, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 108, 0 => some { key := { num := 108, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 109, 0 => some { key := { num := 109, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 110, 0 => some { key := { num := 110, suffix := 0 }, ayats := [1, 2, 3], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 111, 0 => some { key := { num := 111, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 112, 0 => some { key := { num := 112, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 113, 0 => some { key := { num := 113, suffix := 0 }, ayats := [1, 2, 3], deletedAyats := [], ayatHurufs := [(1, [1, 2, 3, 4, 5, 6, 7])], fullHurufs := [1, 2, 3, 4, 5, 6, 7], lampiranSelfRefs := [] }
-  | 114, 0 => some { key := { num := 114, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 115, 0 => some { key := { num := 115, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2, 3, 4, 5], lampiranSelfRefs := [] }
-  | 116, 0 => some { key := { num := 116, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 117, 0 => some { key := { num := 117, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 118, 0 => some { key := { num := 118, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 119, 0 => some { key := { num := 119, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 120, 0 => some { key := { num := 120, suffix := 0 }, ayats := [1, 2, 3], deletedAyats := [], ayatHurufs := [(1, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])], fullHurufs := [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], lampiranSelfRefs := [] }
-  | 121, 0 => some { key := { num := 121, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [(2, [1, 2, 3])], fullHurufs := [1, 2, 3], lampiranSelfRefs := [] }
-  | 122, 0 => some { key := { num := 122, suffix := 0 }, ayats := [1, 2, 3, 4], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 123, 0 => some { key := { num := 123, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2, 3], lampiranSelfRefs := [] }
-  | 124, 0 => some { key := { num := 124, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 125, 0 => some { key := { num := 125, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 126, 0 => some { key := { num := 126, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 127, 0 => some { key := { num := 127, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | _, _ => none
-
-def lookup2023Bucket2 : Nat → Nat → Option ProvisionSig
-  | 128, 0 => some { key := { num := 128, suffix := 0 }, ayats := [1, 2, 3], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 129, 0 => some { key := { num := 129, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2, 3], lampiranSelfRefs := [] }
-  | 130, 0 => some { key := { num := 130, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [(1, [1, 2, 3])], fullHurufs := [1, 2, 3], lampiranSelfRefs := [] }
-  | 131, 0 => some { key := { num := 131, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 132, 0 => some { key := { num := 132, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [(1, [1, 2, 3, 4, 5, 6, 7, 8])], fullHurufs := [1, 2, 3, 4, 5, 6, 7, 8], lampiranSelfRefs := [] }
-  | 133, 0 => some { key := { num := 133, suffix := 0 }, ayats := [1, 2, 3], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 134, 0 => some { key := { num := 134, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 135, 0 => some { key := { num := 135, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 136, 0 => some { key := { num := 136, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [(1, [1, 2, 3, 4, 5])], fullHurufs := [1, 2, 3, 4, 5], lampiranSelfRefs := [] }
-  | 137, 0 => some { key := { num := 137, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 138, 0 => some { key := { num := 138, suffix := 0 }, ayats := [1, 2, 3], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 139, 0 => some { key := { num := 139, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 140, 0 => some { key := { num := 140, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2, 3, 4], lampiranSelfRefs := [] }
-  | 141, 0 => some { key := { num := 141, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 142, 0 => some { key := { num := 142, suffix := 0 }, ayats := [1, 2, 3, 4], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 143, 0 => some { key := { num := 143, suffix := 0 }, ayats := [1, 2, 3, 4], deletedAyats := [], ayatHurufs := [(4, [1, 2])], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 144, 0 => some { key := { num := 144, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 145, 0 => some { key := { num := 145, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 146, 0 => some { key := { num := 146, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 147, 0 => some { key := { num := 147, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 148, 0 => some { key := { num := 148, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 149, 0 => some { key := { num := 149, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 150, 0 => some { key := { num := 150, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 151, 0 => some { key := { num := 151, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 152, 0 => some { key := { num := 152, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 153, 0 => some { key := { num := 153, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 154, 0 => some { key := { num := 154, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2, 3, 4, 5, 6, 7], lampiranSelfRefs := [] }
-  | 155, 0 => some { key := { num := 155, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2, 3, 4, 5, 6, 7, 8], lampiranSelfRefs := [] }
-  | 156, 0 => some { key := { num := 156, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 157, 0 => some { key := { num := 157, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 158, 0 => some { key := { num := 158, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 159, 0 => some { key := { num := 159, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 160, 0 => some { key := { num := 160, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 161, 0 => some { key := { num := 161, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 162, 0 => some { key := { num := 162, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 163, 0 => some { key := { num := 163, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 164, 0 => some { key := { num := 164, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 165, 0 => some { key := { num := 165, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 166, 0 => some { key := { num := 166, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 167, 0 => some { key := { num := 167, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 168, 0 => some { key := { num := 168, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 169, 0 => some { key := { num := 169, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 170, 0 => some { key := { num := 170, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 171, 0 => some { key := { num := 171, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 172, 0 => some { key := { num := 172, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 173, 0 => some { key := { num := 173, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 174, 0 => some { key := { num := 174, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 175, 0 => some { key := { num := 175, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 176, 0 => some { key := { num := 176, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 177, 0 => some { key := { num := 177, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 178, 0 => some { key := { num := 178, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 179, 0 => some { key := { num := 179, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 180, 0 => some { key := { num := 180, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 181, 0 => some { key := { num := 181, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 182, 0 => some { key := { num := 182, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 183, 0 => some { key := { num := 183, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 184, 0 => some { key := { num := 184, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 185, 0 => some { key := { num := 185, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 186, 0 => some { key := { num := 186, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 187, 0 => some { key := { num := 187, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 188, 0 => some { key := { num := 188, suffix := 0 }, ayats := [1, 2, 3, 4, 5, 6], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 189, 0 => some { key := { num := 189, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 190, 0 => some { key := { num := 190, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [(2, [1, 2, 3])], fullHurufs := [1, 2, 3], lampiranSelfRefs := [] }
-  | 191, 0 => some { key := { num := 191, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | _, _ => none
-
-def lookup2023Bucket3 : Nat → Nat → Option ProvisionSig
-  | 192, 0 => some { key := { num := 192, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 193, 0 => some { key := { num := 193, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 194, 0 => some { key := { num := 194, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [(1, [1, 2])], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 195, 0 => some { key := { num := 195, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [(1, [1, 2, 3])], fullHurufs := [1, 2, 3], lampiranSelfRefs := [] }
-  | 196, 0 => some { key := { num := 196, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 197, 0 => some { key := { num := 197, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 198, 0 => some { key := { num := 198, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 199, 0 => some { key := { num := 199, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 200, 0 => some { key := { num := 200, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 201, 0 => some { key := { num := 201, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 202, 0 => some { key := { num := 202, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2, 3, 4], lampiranSelfRefs := [] }
-  | 203, 0 => some { key := { num := 203, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [(1, [1, 2, 3])], fullHurufs := [1, 2, 3], lampiranSelfRefs := [] }
-  | 204, 0 => some { key := { num := 204, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 205, 0 => some { key := { num := 205, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 206, 0 => some { key := { num := 206, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 207, 0 => some { key := { num := 207, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 208, 0 => some { key := { num := 208, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2, 3], lampiranSelfRefs := [] }
-  | 209, 0 => some { key := { num := 209, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 210, 0 => some { key := { num := 210, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2, 3], lampiranSelfRefs := [] }
-  | 211, 0 => some { key := { num := 211, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 212, 0 => some { key := { num := 212, suffix := 0 }, ayats := [1, 2, 3], deletedAyats := [], ayatHurufs := [(2, [1, 2]), (3, [1, 2])], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 213, 0 => some { key := { num := 213, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 214, 0 => some { key := { num := 214, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 215, 0 => some { key := { num := 215, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 216, 0 => some { key := { num := 216, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 217, 0 => some { key := { num := 217, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 218, 0 => some { key := { num := 218, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 219, 0 => some { key := { num := 219, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 220, 0 => some { key := { num := 220, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 221, 0 => some { key := { num := 221, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 222, 0 => some { key := { num := 222, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 223, 0 => some { key := { num := 223, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 224, 0 => some { key := { num := 224, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 225, 0 => some { key := { num := 225, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 226, 0 => some { key := { num := 226, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 227, 0 => some { key := { num := 227, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 228, 0 => some { key := { num := 228, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 229, 0 => some { key := { num := 229, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 230, 0 => some { key := { num := 230, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 231, 0 => some { key := { num := 231, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 232, 0 => some { key := { num := 232, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 233, 0 => some { key := { num := 233, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 234, 0 => some { key := { num := 234, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 235, 0 => some { key := { num := 235, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2, 3, 4], lampiranSelfRefs := [] }
-  | 236, 0 => some { key := { num := 236, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 237, 0 => some { key := { num := 237, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2, 3], lampiranSelfRefs := [] }
-  | 238, 0 => some { key := { num := 238, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 239, 0 => some { key := { num := 239, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 240, 0 => some { key := { num := 240, suffix := 0 }, ayats := [1, 2, 3, 4], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 241, 0 => some { key := { num := 241, suffix := 0 }, ayats := [1, 2, 3, 4], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 242, 0 => some { key := { num := 242, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 243, 0 => some { key := { num := 243, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 244, 0 => some { key := { num := 244, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 245, 0 => some { key := { num := 245, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 246, 0 => some { key := { num := 246, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 247, 0 => some { key := { num := 247, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 248, 0 => some { key := { num := 248, suffix := 0 }, ayats := [1, 2, 3], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 249, 0 => some { key := { num := 249, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 250, 0 => some { key := { num := 250, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 251, 0 => some { key := { num := 251, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 252, 0 => some { key := { num := 252, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 253, 0 => some { key := { num := 253, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 254, 0 => some { key := { num := 254, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [(1, [1, 2, 3])], fullHurufs := [1, 2, 3], lampiranSelfRefs := [] }
-  | 255, 0 => some { key := { num := 255, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | _, _ => none
-
-def lookup2023Bucket4 : Nat → Nat → Option ProvisionSig
-  | 256, 0 => some { key := { num := 256, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 257, 0 => some { key := { num := 257, suffix := 0 }, ayats := [1, 2, 3, 4], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 258, 0 => some { key := { num := 258, suffix := 0 }, ayats := [1, 2, 3], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 259, 0 => some { key := { num := 259, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2, 3], lampiranSelfRefs := [] }
-  | 260, 0 => some { key := { num := 260, suffix := 0 }, ayats := [1, 2, 3, 4], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 261, 0 => some { key := { num := 261, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 262, 0 => some { key := { num := 262, suffix := 0 }, ayats := [1, 2, 3, 4, 5], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 263, 0 => some { key := { num := 263, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 264, 0 => some { key := { num := 264, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 265, 0 => some { key := { num := 265, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 266, 0 => some { key := { num := 266, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 267, 0 => some { key := { num := 267, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 268, 0 => some { key := { num := 268, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 269, 0 => some { key := { num := 269, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 270, 0 => some { key := { num := 270, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 271, 0 => some { key := { num := 271, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 272, 0 => some { key := { num := 272, suffix := 0 }, ayats := [1, 2, 3], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 273, 0 => some { key := { num := 273, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 274, 0 => some { key := { num := 274, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 275, 0 => some { key := { num := 275, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 276, 0 => some { key := { num := 276, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 277, 0 => some { key := { num := 277, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 278, 0 => some { key := { num := 278, suffix := 0 }, ayats := [1, 2, 3], deletedAyats := [], ayatHurufs := [(1, [1, 2, 3, 4, 5]), (2, [1, 2]), (3, [1, 2, 3])], fullHurufs := [1, 2, 3, 4, 5], lampiranSelfRefs := [] }
-  | 279, 0 => some { key := { num := 279, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 280, 0 => some { key := { num := 280, suffix := 0 }, ayats := [1, 2, 3], deletedAyats := [], ayatHurufs := [(1, [1, 2, 3, 4])], fullHurufs := [1, 2, 3, 4], lampiranSelfRefs := [] }
-  | 281, 0 => some { key := { num := 281, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 282, 0 => some { key := { num := 282, suffix := 0 }, ayats := [1, 2, 3], deletedAyats := [], ayatHurufs := [(1, [1, 2])], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 283, 0 => some { key := { num := 283, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 284, 0 => some { key := { num := 284, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 285, 0 => some { key := { num := 285, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 286, 0 => some { key := { num := 286, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 287, 0 => some { key := { num := 287, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 288, 0 => some { key := { num := 288, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 289, 0 => some { key := { num := 289, suffix := 0 }, ayats := [1, 2, 3], deletedAyats := [], ayatHurufs := [(1, [1, 2])], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 290, 0 => some { key := { num := 290, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 291, 0 => some { key := { num := 291, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 292, 0 => some { key := { num := 292, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 293, 0 => some { key := { num := 293, suffix := 0 }, ayats := [1, 2, 3, 4], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 294, 0 => some { key := { num := 294, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 295, 0 => some { key := { num := 295, suffix := 0 }, ayats := [1, 2, 3], deletedAyats := [], ayatHurufs := [(1, [1, 2])], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 296, 0 => some { key := { num := 296, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 297, 0 => some { key := { num := 297, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 298, 0 => some { key := { num := 298, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 299, 0 => some { key := { num := 299, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 300, 0 => some { key := { num := 300, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2, 3], lampiranSelfRefs := [] }
-  | 301, 0 => some { key := { num := 301, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 302, 0 => some { key := { num := 302, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 303, 0 => some { key := { num := 303, suffix := 0 }, ayats := [1, 2, 3], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 304, 0 => some { key := { num := 304, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 305, 0 => some { key := { num := 305, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 306, 0 => some { key := { num := 306, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 307, 0 => some { key := { num := 307, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 308, 0 => some { key := { num := 308, suffix := 0 }, ayats := [1, 2, 3], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 309, 0 => some { key := { num := 309, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 310, 0 => some { key := { num := 310, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 311, 0 => some { key := { num := 311, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 312, 0 => some { key := { num := 312, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 313, 0 => some { key := { num := 313, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 314, 0 => some { key := { num := 314, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 315, 0 => some { key := { num := 315, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 316, 0 => some { key := { num := 316, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 317, 0 => some { key := { num := 317, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 318, 0 => some { key := { num := 318, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 319, 0 => some { key := { num := 319, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2, 3, 4], lampiranSelfRefs := [] }
-  | _, _ => none
-
-def lookup2023Bucket5 : Nat → Nat → Option ProvisionSig
-  | 320, 0 => some { key := { num := 320, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2, 3], lampiranSelfRefs := [] }
-  | 321, 0 => some { key := { num := 321, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2, 3], lampiranSelfRefs := [] }
-  | 322, 0 => some { key := { num := 322, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2, 3], lampiranSelfRefs := [] }
-  | 323, 0 => some { key := { num := 323, suffix := 0 }, ayats := [1, 2, 3], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 324, 0 => some { key := { num := 324, suffix := 0 }, ayats := [1, 2, 3], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 325, 0 => some { key := { num := 325, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2, 3, 4], lampiranSelfRefs := [] }
-  | 326, 0 => some { key := { num := 326, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2, 3, 4], lampiranSelfRefs := [] }
-  | 327, 0 => some { key := { num := 327, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2, 3], lampiranSelfRefs := [] }
-  | 328, 0 => some { key := { num := 328, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2, 3], lampiranSelfRefs := [] }
-  | 329, 0 => some { key := { num := 329, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2, 3], lampiranSelfRefs := [] }
-  | 330, 0 => some { key := { num := 330, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2, 3], lampiranSelfRefs := [] }
-  | 331, 0 => some { key := { num := 331, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 332, 0 => some { key := { num := 332, suffix := 0 }, ayats := [1, 2, 3], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 333, 0 => some { key := { num := 333, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2, 3, 4, 5, 6, 7, 8, 9], lampiranSelfRefs := [] }
-  | 334, 0 => some { key := { num := 334, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2, 3, 4], lampiranSelfRefs := [] }
-  | 335, 0 => some { key := { num := 335, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 336, 0 => some { key := { num := 336, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2, 3, 4, 5], lampiranSelfRefs := [] }
-  | 337, 0 => some { key := { num := 337, suffix := 0 }, ayats := [1, 2, 3], deletedAyats := [], ayatHurufs := [(1, [1, 2])], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 338, 0 => some { key := { num := 338, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [(1, [1, 2, 3])], fullHurufs := [1, 2, 3], lampiranSelfRefs := [] }
-  | 339, 0 => some { key := { num := 339, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2, 3, 4, 5, 6], lampiranSelfRefs := [] }
-  | 340, 0 => some { key := { num := 340, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [(1, [1, 2])], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 341, 0 => some { key := { num := 341, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 342, 0 => some { key := { num := 342, suffix := 0 }, ayats := [1, 2, 3], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 343, 0 => some { key := { num := 343, suffix := 0 }, ayats := [1, 2, 3], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 344, 0 => some { key := { num := 344, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 345, 0 => some { key := { num := 345, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 346, 0 => some { key := { num := 346, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 347, 0 => some { key := { num := 347, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 348, 0 => some { key := { num := 348, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 349, 0 => some { key := { num := 349, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2, 3], lampiranSelfRefs := [] }
-  | 350, 0 => some { key := { num := 350, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 351, 0 => some { key := { num := 351, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 352, 0 => some { key := { num := 352, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 353, 0 => some { key := { num := 353, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 354, 0 => some { key := { num := 354, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 355, 0 => some { key := { num := 355, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 356, 0 => some { key := { num := 356, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 357, 0 => some { key := { num := 357, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 358, 0 => some { key := { num := 358, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 359, 0 => some { key := { num := 359, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [(1, [1, 2])], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 360, 0 => some { key := { num := 360, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 361, 0 => some { key := { num := 361, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 362, 0 => some { key := { num := 362, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 363, 0 => some { key := { num := 363, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 364, 0 => some { key := { num := 364, suffix := 0 }, ayats := [1, 2, 3], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 365, 0 => some { key := { num := 365, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 366, 0 => some { key := { num := 366, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 367, 0 => some { key := { num := 367, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 368, 0 => some { key := { num := 368, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 369, 0 => some { key := { num := 369, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 370, 0 => some { key := { num := 370, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 371, 0 => some { key := { num := 371, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 372, 0 => some { key := { num := 372, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [(1, [1, 2, 3])], fullHurufs := [1, 2, 3], lampiranSelfRefs := [] }
-  | 373, 0 => some { key := { num := 373, suffix := 0 }, ayats := [1, 2, 3], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 374, 0 => some { key := { num := 374, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 375, 0 => some { key := { num := 375, suffix := 0 }, ayats := [1, 2, 3], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 376, 0 => some { key := { num := 376, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 377, 0 => some { key := { num := 377, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 378, 0 => some { key := { num := 378, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 379, 0 => some { key := { num := 379, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 380, 0 => some { key := { num := 380, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 381, 0 => some { key := { num := 381, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 382, 0 => some { key := { num := 382, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 383, 0 => some { key := { num := 383, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2, 3], lampiranSelfRefs := [] }
-  | _, _ => none
-
-def lookup2023Bucket6 : Nat → Nat → Option ProvisionSig
-  | 384, 0 => some { key := { num := 384, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [(1, [1, 2, 3])], fullHurufs := [1, 2, 3], lampiranSelfRefs := [] }
-  | 385, 0 => some { key := { num := 385, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [(1, [1, 2, 3, 4])], fullHurufs := [1, 2, 3, 4], lampiranSelfRefs := [] }
-  | 386, 0 => some { key := { num := 386, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [(1, [1, 2])], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 387, 0 => some { key := { num := 387, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [(1, [1, 2])], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 388, 0 => some { key := { num := 388, suffix := 0 }, ayats := [1, 2, 3], deletedAyats := [], ayatHurufs := [(1, [1, 2, 3])], fullHurufs := [1, 2, 3], lampiranSelfRefs := [] }
-  | 389, 0 => some { key := { num := 389, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 390, 0 => some { key := { num := 390, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 391, 0 => some { key := { num := 391, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 392, 0 => some { key := { num := 392, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [(1, [1, 2, 3, 4, 5, 6, 7])], fullHurufs := [1, 2, 3, 4, 5, 6, 7], lampiranSelfRefs := [] }
-  | 393, 0 => some { key := { num := 393, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 394, 0 => some { key := { num := 394, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 395, 0 => some { key := { num := 395, suffix := 0 }, ayats := [1, 2, 3], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 396, 0 => some { key := { num := 396, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 397, 0 => some { key := { num := 397, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 398, 0 => some { key := { num := 398, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [(1, [1, 2])], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 399, 0 => some { key := { num := 399, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 400, 0 => some { key := { num := 400, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 401, 0 => some { key := { num := 401, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 402, 0 => some { key := { num := 402, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [(1, [1, 2])], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 403, 0 => some { key := { num := 403, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 404, 0 => some { key := { num := 404, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 405, 0 => some { key := { num := 405, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 406, 0 => some { key := { num := 406, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 407, 0 => some { key := { num := 407, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 408, 0 => some { key := { num := 408, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 409, 0 => some { key := { num := 409, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 410, 0 => some { key := { num := 410, suffix := 0 }, ayats := [1, 2, 3], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 411, 0 => some { key := { num := 411, suffix := 0 }, ayats := [1, 2, 3, 4], deletedAyats := [], ayatHurufs := [(2, [1, 2])], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 412, 0 => some { key := { num := 412, suffix := 0 }, ayats := [1, 2, 3, 4], deletedAyats := [], ayatHurufs := [(2, [1, 2])], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 413, 0 => some { key := { num := 413, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 414, 0 => some { key := { num := 414, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [(1, [1, 2, 3])], fullHurufs := [1, 2, 3], lampiranSelfRefs := [] }
-  | 415, 0 => some { key := { num := 415, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 416, 0 => some { key := { num := 416, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 417, 0 => some { key := { num := 417, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 418, 0 => some { key := { num := 418, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [(2, [1, 2])], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 419, 0 => some { key := { num := 419, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 420, 0 => some { key := { num := 420, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 421, 0 => some { key := { num := 421, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 422, 0 => some { key := { num := 422, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 423, 0 => some { key := { num := 423, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 424, 0 => some { key := { num := 424, suffix := 0 }, ayats := [1, 2, 3, 4, 5], deletedAyats := [], ayatHurufs := [(4, [1, 2])], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 425, 0 => some { key := { num := 425, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 426, 0 => some { key := { num := 426, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [(1, [1, 2, 3])], fullHurufs := [1, 2, 3], lampiranSelfRefs := [] }
-  | 427, 0 => some { key := { num := 427, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 428, 0 => some { key := { num := 428, suffix := 0 }, ayats := [1, 2, 3], deletedAyats := [], ayatHurufs := [(3, [1, 2])], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 429, 0 => some { key := { num := 429, suffix := 0 }, ayats := [1, 2, 3], deletedAyats := [], ayatHurufs := [(2, [1, 2])], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 430, 0 => some { key := { num := 430, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 431, 0 => some { key := { num := 431, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 432, 0 => some { key := { num := 432, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 433, 0 => some { key := { num := 433, suffix := 0 }, ayats := [1, 2, 3], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 434, 0 => some { key := { num := 434, suffix := 0 }, ayats := [1, 2, 3], deletedAyats := [], ayatHurufs := [(2, [1, 2])], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 435, 0 => some { key := { num := 435, suffix := 0 }, ayats := [1, 2, 3], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 436, 0 => some { key := { num := 436, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 437, 0 => some { key := { num := 437, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 438, 0 => some { key := { num := 438, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 439, 0 => some { key := { num := 439, suffix := 0 }, ayats := [1, 2, 3, 4], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 440, 0 => some { key := { num := 440, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 441, 0 => some { key := { num := 441, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 442, 0 => some { key := { num := 442, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 443, 0 => some { key := { num := 443, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 444, 0 => some { key := { num := 444, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 445, 0 => some { key := { num := 445, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 446, 0 => some { key := { num := 446, suffix := 0 }, ayats := [1, 2, 3, 4], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 447, 0 => some { key := { num := 447, suffix := 0 }, ayats := [1, 2, 3], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | _, _ => none
-
-def lookup2023Bucket7 : Nat → Nat → Option ProvisionSig
-  | 448, 0 => some { key := { num := 448, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [(1, [1, 2])], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 449, 0 => some { key := { num := 449, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [(1, [1, 2, 3, 4, 5, 6])], fullHurufs := [1, 2, 3, 4, 5, 6], lampiranSelfRefs := [] }
-  | 450, 0 => some { key := { num := 450, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 451, 0 => some { key := { num := 451, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 452, 0 => some { key := { num := 452, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 453, 0 => some { key := { num := 453, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 454, 0 => some { key := { num := 454, suffix := 0 }, ayats := [1, 2, 3, 4, 5], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 455, 0 => some { key := { num := 455, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 456, 0 => some { key := { num := 456, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 457, 0 => some { key := { num := 457, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 458, 0 => some { key := { num := 458, suffix := 0 }, ayats := [1, 2, 3], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 459, 0 => some { key := { num := 459, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 460, 0 => some { key := { num := 460, suffix := 0 }, ayats := [1, 2, 3], deletedAyats := [], ayatHurufs := [(3, [1, 2])], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 461, 0 => some { key := { num := 461, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 462, 0 => some { key := { num := 462, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 463, 0 => some { key := { num := 463, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 464, 0 => some { key := { num := 464, suffix := 0 }, ayats := [1, 2, 3], deletedAyats := [], ayatHurufs := [(1, [1, 2])], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 465, 0 => some { key := { num := 465, suffix := 0 }, ayats := [1, 2, 3], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 466, 0 => some { key := { num := 466, suffix := 0 }, ayats := [1, 2, 3, 4, 5], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 467, 0 => some { key := { num := 467, suffix := 0 }, ayats := [1, 2, 3], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 468, 0 => some { key := { num := 468, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 469, 0 => some { key := { num := 469, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 470, 0 => some { key := { num := 470, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2, 3], lampiranSelfRefs := [] }
-  | 471, 0 => some { key := { num := 471, suffix := 0 }, ayats := [1, 2, 3], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 472, 0 => some { key := { num := 472, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 473, 0 => some { key := { num := 473, suffix := 0 }, ayats := [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], deletedAyats := [], ayatHurufs := [(2, [1, 2, 3, 4]), (3, [1, 2, 3])], fullHurufs := [1, 2, 3, 4], lampiranSelfRefs := [] }
-  | 474, 0 => some { key := { num := 474, suffix := 0 }, ayats := [1, 2, 3], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 475, 0 => some { key := { num := 475, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 476, 0 => some { key := { num := 476, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 477, 0 => some { key := { num := 477, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [(1, [1, 2, 3, 4, 5, 6, 7])], fullHurufs := [1, 2, 3, 4, 5, 6, 7], lampiranSelfRefs := [] }
-  | 478, 0 => some { key := { num := 478, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 479, 0 => some { key := { num := 479, suffix := 0 }, ayats := [1, 2, 3, 4], deletedAyats := [], ayatHurufs := [(2, [1, 2, 3, 4])], fullHurufs := [1, 2, 3, 4], lampiranSelfRefs := [] }
-  | 480, 0 => some { key := { num := 480, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 481, 0 => some { key := { num := 481, suffix := 0 }, ayats := [1, 2, 3], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 482, 0 => some { key := { num := 482, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [(1, [1, 2])], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 483, 0 => some { key := { num := 483, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [(1, [1, 2])], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 484, 0 => some { key := { num := 484, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 485, 0 => some { key := { num := 485, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 486, 0 => some { key := { num := 486, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 487, 0 => some { key := { num := 487, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 488, 0 => some { key := { num := 488, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 489, 0 => some { key := { num := 489, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 490, 0 => some { key := { num := 490, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 491, 0 => some { key := { num := 491, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 492, 0 => some { key := { num := 492, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 493, 0 => some { key := { num := 493, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 494, 0 => some { key := { num := 494, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 495, 0 => some { key := { num := 495, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 496, 0 => some { key := { num := 496, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 497, 0 => some { key := { num := 497, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 498, 0 => some { key := { num := 498, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 499, 0 => some { key := { num := 499, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2, 3], lampiranSelfRefs := [] }
-  | 500, 0 => some { key := { num := 500, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 501, 0 => some { key := { num := 501, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 502, 0 => some { key := { num := 502, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2, 3, 4, 5, 6], lampiranSelfRefs := [] }
-  | 503, 0 => some { key := { num := 503, suffix := 0 }, ayats := [1, 2, 3], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 504, 0 => some { key := { num := 504, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 505, 0 => some { key := { num := 505, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 506, 0 => some { key := { num := 506, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 507, 0 => some { key := { num := 507, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 508, 0 => some { key := { num := 508, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 509, 0 => some { key := { num := 509, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2, 3], lampiranSelfRefs := [] }
-  | 510, 0 => some { key := { num := 510, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 511, 0 => some { key := { num := 511, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2, 3], lampiranSelfRefs := [] }
-  | _, _ => none
-
-def lookup2023Bucket8 : Nat → Nat → Option ProvisionSig
-  | 512, 0 => some { key := { num := 512, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2, 3, 4], lampiranSelfRefs := [] }
-  | 513, 0 => some { key := { num := 513, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 514, 0 => some { key := { num := 514, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 515, 0 => some { key := { num := 515, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 516, 0 => some { key := { num := 516, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2, 3], lampiranSelfRefs := [] }
-  | 517, 0 => some { key := { num := 517, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 518, 0 => some { key := { num := 518, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 519, 0 => some { key := { num := 519, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 520, 0 => some { key := { num := 520, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [(1, [1, 2, 3, 4])], fullHurufs := [1, 2, 3, 4], lampiranSelfRefs := [] }
-  | 521, 0 => some { key := { num := 521, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 522, 0 => some { key := { num := 522, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 523, 0 => some { key := { num := 523, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 524, 0 => some { key := { num := 524, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 525, 0 => some { key := { num := 525, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 526, 0 => some { key := { num := 526, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 527, 0 => some { key := { num := 527, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 528, 0 => some { key := { num := 528, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 529, 0 => some { key := { num := 529, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 530, 0 => some { key := { num := 530, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 531, 0 => some { key := { num := 531, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 532, 0 => some { key := { num := 532, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [(1, [1, 2])], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 533, 0 => some { key := { num := 533, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 534, 0 => some { key := { num := 534, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 535, 0 => some { key := { num := 535, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 536, 0 => some { key := { num := 536, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 537, 0 => some { key := { num := 537, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2, 3, 4], lampiranSelfRefs := [] }
-  | 538, 0 => some { key := { num := 538, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 539, 0 => some { key := { num := 539, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 540, 0 => some { key := { num := 540, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 541, 0 => some { key := { num := 541, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 542, 0 => some { key := { num := 542, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 543, 0 => some { key := { num := 543, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 544, 0 => some { key := { num := 544, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 545, 0 => some { key := { num := 545, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 546, 0 => some { key := { num := 546, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 547, 0 => some { key := { num := 547, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 548, 0 => some { key := { num := 548, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 549, 0 => some { key := { num := 549, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 550, 0 => some { key := { num := 550, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 551, 0 => some { key := { num := 551, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 552, 0 => some { key := { num := 552, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 553, 0 => some { key := { num := 553, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [(1, [1, 2]), (2, [1, 2, 3])], fullHurufs := [1, 2, 3], lampiranSelfRefs := [] }
-  | 554, 0 => some { key := { num := 554, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [(2, [1, 2, 3])], fullHurufs := [1, 2, 3], lampiranSelfRefs := [] }
-  | 555, 0 => some { key := { num := 555, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 556, 0 => some { key := { num := 556, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [(1, [1, 2, 3])], fullHurufs := [1, 2, 3], lampiranSelfRefs := [] }
-  | 557, 0 => some { key := { num := 557, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 558, 0 => some { key := { num := 558, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2, 3, 4], lampiranSelfRefs := [] }
-  | 559, 0 => some { key := { num := 559, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 560, 0 => some { key := { num := 560, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 561, 0 => some { key := { num := 561, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 562, 0 => some { key := { num := 562, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 563, 0 => some { key := { num := 563, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 564, 0 => some { key := { num := 564, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 565, 0 => some { key := { num := 565, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 566, 0 => some { key := { num := 566, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 567, 0 => some { key := { num := 567, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 568, 0 => some { key := { num := 568, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 569, 0 => some { key := { num := 569, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 570, 0 => some { key := { num := 570, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 571, 0 => some { key := { num := 571, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 572, 0 => some { key := { num := 572, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 573, 0 => some { key := { num := 573, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 574, 0 => some { key := { num := 574, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [(1, [1, 2])], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 575, 0 => some { key := { num := 575, suffix := 0 }, ayats := [1, 2, 3], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | _, _ => none
-
-def lookup2023Bucket9 : Nat → Nat → Option ProvisionSig
-  | 576, 0 => some { key := { num := 576, suffix := 0 }, ayats := [1, 2, 3], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 577, 0 => some { key := { num := 577, suffix := 0 }, ayats := [1, 2, 3, 4], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 578, 0 => some { key := { num := 578, suffix := 0 }, ayats := [1, 2, 3, 4], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 579, 0 => some { key := { num := 579, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [(1, [1, 2])], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 580, 0 => some { key := { num := 580, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [(1, [1, 2, 3, 4, 5, 6])], fullHurufs := [1, 2, 3, 4, 5, 6], lampiranSelfRefs := [] }
-  | 581, 0 => some { key := { num := 581, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 582, 0 => some { key := { num := 582, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 583, 0 => some { key := { num := 583, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 584, 0 => some { key := { num := 584, suffix := 0 }, ayats := [1, 2, 3], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 585, 0 => some { key := { num := 585, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 586, 0 => some { key := { num := 586, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 587, 0 => some { key := { num := 587, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 588, 0 => some { key := { num := 588, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [(1, [1, 2, 3])], fullHurufs := [1, 2, 3], lampiranSelfRefs := [] }
-  | 589, 0 => some { key := { num := 589, suffix := 0 }, ayats := [1, 2, 3], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 590, 0 => some { key := { num := 590, suffix := 0 }, ayats := [1, 2, 3], deletedAyats := [], ayatHurufs := [(3, [1, 2])], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 591, 0 => some { key := { num := 591, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 592, 0 => some { key := { num := 592, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 593, 0 => some { key := { num := 593, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 594, 0 => some { key := { num := 594, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 595, 0 => some { key := { num := 595, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 596, 0 => some { key := { num := 596, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 597, 0 => some { key := { num := 597, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 598, 0 => some { key := { num := 598, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2, 3, 4, 5], lampiranSelfRefs := [] }
-  | 599, 0 => some { key := { num := 599, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2, 3, 4], lampiranSelfRefs := [] }
-  | 600, 0 => some { key := { num := 600, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 601, 0 => some { key := { num := 601, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 602, 0 => some { key := { num := 602, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 603, 0 => some { key := { num := 603, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 604, 0 => some { key := { num := 604, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 605, 0 => some { key := { num := 605, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [(1, [1, 2])], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 606, 0 => some { key := { num := 606, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 607, 0 => some { key := { num := 607, suffix := 0 }, ayats := [1, 2, 3], deletedAyats := [], ayatHurufs := [(1, [1, 2, 3]), (2, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26])], fullHurufs := [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26], lampiranSelfRefs := [] }
-  | 608, 0 => some { key := { num := 608, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 609, 0 => some { key := { num := 609, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [(1, [1, 2, 3]), (2, [1, 2, 3])], fullHurufs := [1, 2, 3], lampiranSelfRefs := [] }
-  | 610, 0 => some { key := { num := 610, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [(1, [1, 2, 3]), (2, [1, 2, 3])], fullHurufs := [1, 2, 3], lampiranSelfRefs := [] }
-  | 611, 0 => some { key := { num := 611, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 612, 0 => some { key := { num := 612, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 613, 0 => some { key := { num := 613, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 614, 0 => some { key := { num := 614, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2, 3, 4], lampiranSelfRefs := [] }
-  | 615, 0 => some { key := { num := 615, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [(1, [1, 2])], fullHurufs := [1, 2], lampiranSelfRefs := [] }
-  | 616, 0 => some { key := { num := 616, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 617, 0 => some { key := { num := 617, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 618, 0 => some { key := { num := 618, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 619, 0 => some { key := { num := 619, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 620, 0 => some { key := { num := 620, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 621, 0 => some { key := { num := 621, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 622, 0 => some { key := { num := 622, suffix := 0 }, ayats := [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21], deletedAyats := [], ayatHurufs := [(1, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 54, 81]), (2, [1, 2]), (4, [1, 2, 3, 4, 5]), (5, [1, 2]), (7, [1, 2]), (10, [1, 2, 3, 4, 5]), (11, [1, 2]), (13, [1, 2, 3, 4, 5, 6]), (14, [1, 2, 3]), (15, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]), (16, [1, 2, 3, 4, 5]), (17, [1, 2]), (18, [1, 2, 3, 4]), (21, [1, 2, 3, 4])], fullHurufs := [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 54, 81], lampiranSelfRefs := [] }
-  | 623, 0 => some { key := { num := 623, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | 624, 0 => some { key := { num := 624, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] }
-  | _, _ => none
-
-def lookup2023 (k : PasalKey) : Option ProvisionSig :=
-  match k.num / 64 with
-  | 0 => lookup2023Bucket0 k.num k.suffix
-  | 1 => lookup2023Bucket1 k.num k.suffix
-  | 2 => lookup2023Bucket2 k.num k.suffix
-  | 3 => lookup2023Bucket3 k.num k.suffix
-  | 4 => lookup2023Bucket4 k.num k.suffix
-  | 5 => lookup2023Bucket5 k.num k.suffix
-  | 6 => lookup2023Bucket6 k.num k.suffix
-  | 7 => lookup2023Bucket7 k.num k.suffix
-  | 8 => lookup2023Bucket8 k.num k.suffix
-  | 9 => lookup2023Bucket9 k.num k.suffix
-  | _ => none
-
-def lookupPatchUU1_2026 : Nat → Nat → Option PatchOp
-  | 3, 0 => some (PatchOp.amend { key := { num := 3, suffix := 0 }, ayats := [1, 2, 3, 4, 5, 6, 7], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] })
-  | 8, 0 => some (PatchOp.amend { key := { num := 8, suffix := 0 }, ayats := [1, 2, 3, 4, 5], deletedAyats := [3], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] })
-  | 37, 0 => some (PatchOp.amend { key := { num := 37, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] })
-  | 49, 0 => some (PatchOp.amend { key := { num := 49, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] })
-  | 66, 0 => some (PatchOp.amend { key := { num := 66, suffix := 0 }, ayats := [1, 2, 3, 4, 5, 6], deletedAyats := [], ayatHurufs := [(1, [1, 2, 3, 4, 5, 6])], fullHurufs := [1, 2, 3, 4, 5, 6], lampiranSelfRefs := [] })
-  | 69, 0 => some (PatchOp.amend { key := { num := 69, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] })
-  | 76, 0 => some (PatchOp.amend { key := { num := 76, suffix := 0 }, ayats := [1, 2, 3, 4, 5, 6, 7, 8], deletedAyats := [], ayatHurufs := [(3, [1, 2])], fullHurufs := [1, 2], lampiranSelfRefs := [] })
-  | 77, 0 => some (PatchOp.amend { key := { num := 77, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] })
-  | 82, 0 => some (PatchOp.amend { key := { num := 82, suffix := 0 }, ayats := [1, 2, 3, 4, 5], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [3] })
-  | 83, 0 => some (PatchOp.amend { key := { num := 83, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] })
-  | 84, 0 => some (PatchOp.amend { key := { num := 84, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] })
-  | 90, 0 => some (PatchOp.amend { key := { num := 90, suffix := 0 }, ayats := [1, 2, 3], deletedAyats := [], ayatHurufs := [(1, [1, 2, 3])], fullHurufs := [1, 2, 3], lampiranSelfRefs := [] })
-  | 91, 0 => some (PatchOp.amend { key := { num := 91, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2, 3, 4, 5, 6], lampiranSelfRefs := [] })
-  | 95, 0 => some (PatchOp.amend { key := { num := 95, suffix := 0 }, ayats := [1, 2, 3, 4, 5], deletedAyats := [], ayatHurufs := [(2, [1, 2, 3])], fullHurufs := [1, 2, 3], lampiranSelfRefs := [] })
-  | 99, 0 => some (PatchOp.amend { key := { num := 99, suffix := 0 }, ayats := [1, 2, 3, 4], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] })
-  | 100, 0 => some (PatchOp.amend { key := { num := 100, suffix := 0 }, ayats := [1, 2, 3, 4, 5, 6], deletedAyats := [2, 5], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] })
-  | 101, 0 => some (PatchOp.amend { key := { num := 101, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] })
-  | 103, 0 => some (PatchOp.amend { key := { num := 103, suffix := 0 }, ayats := [1, 2, 3, 4, 5, 6, 7], deletedAyats := [], ayatHurufs := [(1, [1, 2, 3, 4, 5]), (6, [1, 2, 3, 4, 5])], fullHurufs := [1, 2, 3, 4, 5], lampiranSelfRefs := [] })
-  | 120, 0 => some (PatchOp.amend { key := { num := 120, suffix := 0 }, ayats := [1, 2, 3, 4, 5, 6, 7, 8], deletedAyats := [], ayatHurufs := [(1, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])], fullHurufs := [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], lampiranSelfRefs := [] })
-  | 121, 0 => some (PatchOp.amend { key := { num := 121, suffix := 0 }, ayats := [1, 2, 3], deletedAyats := [], ayatHurufs := [(2, [1, 2, 3])], fullHurufs := [1, 2, 3], lampiranSelfRefs := [] })
-  | 132, 0 => some (PatchOp.amend { key := { num := 132, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [(1, [1, 2, 3, 4, 5, 6, 7, 8]), (2, [1, 2, 3, 4, 5, 6, 7])], fullHurufs := [1, 2, 3, 4, 5, 6, 7, 8], lampiranSelfRefs := [] })
-  | 136, 0 => some (PatchOp.amend { key := { num := 136, suffix := 0 }, ayats := [1, 2, 3], deletedAyats := [], ayatHurufs := [(1, [1, 2, 3, 4, 5])], fullHurufs := [1, 2, 3, 4, 5], lampiranSelfRefs := [] })
-  | 196, 0 => some (PatchOp.amend { key := { num := 196, suffix := 0 }, ayats := [1, 2, 3], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] })
-  | 243, 0 => some (PatchOp.amend { key := { num := 243, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] })
-  | 251, 0 => some (PatchOp.amend { key := { num := 251, suffix := 0 }, ayats := [1, 2, 3], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] })
-  | 263, 0 => some (PatchOp.amend { key := { num := 263, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] })
-  | 264, 0 => some (PatchOp.amend { key := { num := 264, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] })
-  | 281, 0 => some (PatchOp.amend { key := { num := 281, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] })
-  | 295, 0 => some (PatchOp.amend { key := { num := 295, suffix := 0 }, ayats := [1, 2, 3], deletedAyats := [], ayatHurufs := [(1, [1, 2])], fullHurufs := [1, 2], lampiranSelfRefs := [] })
-  | 296, 0 => some (PatchOp.amend { key := { num := 296, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] })
-  | 297, 0 => some (PatchOp.amend { key := { num := 297, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] })
-  | 299, 0 => some (PatchOp.amend { key := { num := 299, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] })
-  | 300, 0 => some (PatchOp.amend { key := { num := 300, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [(1, [1, 2, 3])], fullHurufs := [1, 2, 3], lampiranSelfRefs := [] })
-  | 332, 0 => some (PatchOp.amend { key := { num := 332, suffix := 0 }, ayats := [1, 2, 3], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] })
-  | 375, 0 => some (PatchOp.amend { key := { num := 375, suffix := 0 }, ayats := [1, 2, 3], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] })
-  | 398, 0 => some (PatchOp.amend { key := { num := 398, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [(1, [1, 2])], fullHurufs := [1, 2], lampiranSelfRefs := [] })
-  | 407, 0 => some (PatchOp.amend { key := { num := 407, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] })
-  | 455, 0 => some (PatchOp.amend { key := { num := 455, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] })
-  | 457, 0 => some (PatchOp.amend { key := { num := 457, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] })
-  | 473, 0 => some (PatchOp.amend { key := { num := 473, suffix := 0 }, ayats := [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], deletedAyats := [], ayatHurufs := [(2, [1, 2, 3, 4]), (3, [1, 2, 3])], fullHurufs := [1, 2, 3, 4], lampiranSelfRefs := [] })
-  | 521, 0 => some (PatchOp.amend { key := { num := 521, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] })
-  | 597, 0 => some (PatchOp.amend { key := { num := 597, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] })
-  | 599, 1 => some (PatchOp.insert { key := { num := 599, suffix := 1 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] })
-  | 605, 0 => some (PatchOp.amend { key := { num := 605, suffix := 0 }, ayats := [], deletedAyats := [], ayatHurufs := [], fullHurufs := [1, 2], lampiranSelfRefs := [] })
-  | 606, 0 => some (PatchOp.amend { key := { num := 606, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] })
-  | 609, 0 => some (PatchOp.amend { key := { num := 609, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [(1, [1, 2, 3]), (2, [1, 2, 3])], fullHurufs := [1, 2, 3], lampiranSelfRefs := [] })
-  | 610, 0 => some (PatchOp.amend { key := { num := 610, suffix := 0 }, ayats := [1, 2], deletedAyats := [], ayatHurufs := [(1, [1, 2, 3]), (2, [1, 2, 3])], fullHurufs := [1, 2, 3], lampiranSelfRefs := [] })
-  | 613, 0 => some (PatchOp.amend { key := { num := 613, suffix := 0 }, ayats := [1, 2, 3], deletedAyats := [], ayatHurufs := [], fullHurufs := [], lampiranSelfRefs := [] })
-  | 615, 0 => some (PatchOp.delete { num := 615, suffix := 0 })
-  | 616, 0 => some (PatchOp.delete { num := 616, suffix := 0 })
-  | 622, 0 => some (PatchOp.amend { key := { num := 622, suffix := 0 }, ayats := [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21], deletedAyats := [14], ayatHurufs := [(1, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 54, 81]), (2, [1, 2]), (4, [1, 2, 3, 4, 5]), (5, [1, 2]), (6, [1, 2]), (7, [1, 2]), (10, [1, 2, 3, 4, 5]), (11, [1, 2]), (13, [1, 2, 3, 4, 5, 6]), (15, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]), (16, [1, 2, 3, 4, 5]), (17, [1, 2]), (18, [1, 2, 3, 4]), (21, [1, 2, 3, 4])], fullHurufs := [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 54, 81], lampiranSelfRefs := [] })
-  | _, _ => none
-
-def allKeys2023 : List PasalKey := [{ num := 1, suffix := 0 }, { num := 2, suffix := 0 }, { num := 3, suffix := 0 }, { num := 4, suffix := 0 }, { num := 5, suffix := 0 }, { num := 6, suffix := 0 }, { num := 7, suffix := 0 }, { num := 8, suffix := 0 }, { num := 9, suffix := 0 }, { num := 10, suffix := 0 }, { num := 11, suffix := 0 }, { num := 12, suffix := 0 }, { num := 13, suffix := 0 }, { num := 14, suffix := 0 }, { num := 15, suffix := 0 }, { num := 16, suffix := 0 }, { num := 17, suffix := 0 }, { num := 18, suffix := 0 }, { num := 19, suffix := 0 }, { num := 20, suffix := 0 }, { num := 21, suffix := 0 }, { num := 22, suffix := 0 }, { num := 23, suffix := 0 }, { num := 24, suffix := 0 }, { num := 25, suffix := 0 }, { num := 26, suffix := 0 }, { num := 27, suffix := 0 }, { num := 28, suffix := 0 }, { num := 29, suffix := 0 }, { num := 30, suffix := 0 }, { num := 31, suffix := 0 }, { num := 32, suffix := 0 }, { num := 33, suffix := 0 }, { num := 34, suffix := 0 }, { num := 35, suffix := 0 }, { num := 36, suffix := 0 }, { num := 37, suffix := 0 }, { num := 38, suffix := 0 }, { num := 39, suffix := 0 }, { num := 40, suffix := 0 }, { num := 41, suffix := 0 }, { num := 42, suffix := 0 }, { num := 43, suffix := 0 }, { num := 44, suffix := 0 }, { num := 45, suffix := 0 }, { num := 46, suffix := 0 }, { num := 47, suffix := 0 }, { num := 48, suffix := 0 }, { num := 49, suffix := 0 }, { num := 50, suffix := 0 }, { num := 51, suffix := 0 }, { num := 52, suffix := 0 }, { num := 53, suffix := 0 }, { num := 54, suffix := 0 }, { num := 55, suffix := 0 }, { num := 56, suffix := 0 }, { num := 57, suffix := 0 }, { num := 58, suffix := 0 }, { num := 59, suffix := 0 }, { num := 60, suffix := 0 }, { num := 61, suffix := 0 }, { num := 62, suffix := 0 }, { num := 63, suffix := 0 }, { num := 64, suffix := 0 }, { num := 65, suffix := 0 }, { num := 66, suffix := 0 }, { num := 67, suffix := 0 }, { num := 68, suffix := 0 }, { num := 69, suffix := 0 }, { num := 70, suffix := 0 }, { num := 71, suffix := 0 }, { num := 72, suffix := 0 }, { num := 73, suffix := 0 }, { num := 74, suffix := 0 }, { num := 75, suffix := 0 }, { num := 76, suffix := 0 }, { num := 77, suffix := 0 }, { num := 78, suffix := 0 }, { num := 79, suffix := 0 }, { num := 80, suffix := 0 }, { num := 81, suffix := 0 }, { num := 82, suffix := 0 }, { num := 83, suffix := 0 }, { num := 84, suffix := 0 }, { num := 85, suffix := 0 }, { num := 86, suffix := 0 }, { num := 87, suffix := 0 }, { num := 88, suffix := 0 }, { num := 89, suffix := 0 }, { num := 90, suffix := 0 }, { num := 91, suffix := 0 }, { num := 92, suffix := 0 }, { num := 93, suffix := 0 }, { num := 94, suffix := 0 }, { num := 95, suffix := 0 }, { num := 96, suffix := 0 }, { num := 97, suffix := 0 }, { num := 98, suffix := 0 }, { num := 99, suffix := 0 }, { num := 100, suffix := 0 }, { num := 101, suffix := 0 }, { num := 102, suffix := 0 }, { num := 103, suffix := 0 }, { num := 104, suffix := 0 }, { num := 105, suffix := 0 }, { num := 106, suffix := 0 }, { num := 107, suffix := 0 }, { num := 108, suffix := 0 }, { num := 109, suffix := 0 }, { num := 110, suffix := 0 }, { num := 111, suffix := 0 }, { num := 112, suffix := 0 }, { num := 113, suffix := 0 }, { num := 114, suffix := 0 }, { num := 115, suffix := 0 }, { num := 116, suffix := 0 }, { num := 117, suffix := 0 }, { num := 118, suffix := 0 }, { num := 119, suffix := 0 }, { num := 120, suffix := 0 }, { num := 121, suffix := 0 }, { num := 122, suffix := 0 }, { num := 123, suffix := 0 }, { num := 124, suffix := 0 }, { num := 125, suffix := 0 }, { num := 126, suffix := 0 }, { num := 127, suffix := 0 }, { num := 128, suffix := 0 }, { num := 129, suffix := 0 }, { num := 130, suffix := 0 }, { num := 131, suffix := 0 }, { num := 132, suffix := 0 }, { num := 133, suffix := 0 }, { num := 134, suffix := 0 }, { num := 135, suffix := 0 }, { num := 136, suffix := 0 }, { num := 137, suffix := 0 }, { num := 138, suffix := 0 }, { num := 139, suffix := 0 }, { num := 140, suffix := 0 }, { num := 141, suffix := 0 }, { num := 142, suffix := 0 }, { num := 143, suffix := 0 }, { num := 144, suffix := 0 }, { num := 145, suffix := 0 }, { num := 146, suffix := 0 }, { num := 147, suffix := 0 }, { num := 148, suffix := 0 }, { num := 149, suffix := 0 }, { num := 150, suffix := 0 }, { num := 151, suffix := 0 }, { num := 152, suffix := 0 }, { num := 153, suffix := 0 }, { num := 154, suffix := 0 }, { num := 155, suffix := 0 }, { num := 156, suffix := 0 }, { num := 157, suffix := 0 }, { num := 158, suffix := 0 }, { num := 159, suffix := 0 }, { num := 160, suffix := 0 }, { num := 161, suffix := 0 }, { num := 162, suffix := 0 }, { num := 163, suffix := 0 }, { num := 164, suffix := 0 }, { num := 165, suffix := 0 }, { num := 166, suffix := 0 }, { num := 167, suffix := 0 }, { num := 168, suffix := 0 }, { num := 169, suffix := 0 }, { num := 170, suffix := 0 }, { num := 171, suffix := 0 }, { num := 172, suffix := 0 }, { num := 173, suffix := 0 }, { num := 174, suffix := 0 }, { num := 175, suffix := 0 }, { num := 176, suffix := 0 }, { num := 177, suffix := 0 }, { num := 178, suffix := 0 }, { num := 179, suffix := 0 }, { num := 180, suffix := 0 }, { num := 181, suffix := 0 }, { num := 182, suffix := 0 }, { num := 183, suffix := 0 }, { num := 184, suffix := 0 }, { num := 185, suffix := 0 }, { num := 186, suffix := 0 }, { num := 187, suffix := 0 }, { num := 188, suffix := 0 }, { num := 189, suffix := 0 }, { num := 190, suffix := 0 }, { num := 191, suffix := 0 }, { num := 192, suffix := 0 }, { num := 193, suffix := 0 }, { num := 194, suffix := 0 }, { num := 195, suffix := 0 }, { num := 196, suffix := 0 }, { num := 197, suffix := 0 }, { num := 198, suffix := 0 }, { num := 199, suffix := 0 }, { num := 200, suffix := 0 }, { num := 201, suffix := 0 }, { num := 202, suffix := 0 }, { num := 203, suffix := 0 }, { num := 204, suffix := 0 }, { num := 205, suffix := 0 }, { num := 206, suffix := 0 }, { num := 207, suffix := 0 }, { num := 208, suffix := 0 }, { num := 209, suffix := 0 }, { num := 210, suffix := 0 }, { num := 211, suffix := 0 }, { num := 212, suffix := 0 }, { num := 213, suffix := 0 }, { num := 214, suffix := 0 }, { num := 215, suffix := 0 }, { num := 216, suffix := 0 }, { num := 217, suffix := 0 }, { num := 218, suffix := 0 }, { num := 219, suffix := 0 }, { num := 220, suffix := 0 }, { num := 221, suffix := 0 }, { num := 222, suffix := 0 }, { num := 223, suffix := 0 }, { num := 224, suffix := 0 }, { num := 225, suffix := 0 }, { num := 226, suffix := 0 }, { num := 227, suffix := 0 }, { num := 228, suffix := 0 }, { num := 229, suffix := 0 }, { num := 230, suffix := 0 }, { num := 231, suffix := 0 }, { num := 232, suffix := 0 }, { num := 233, suffix := 0 }, { num := 234, suffix := 0 }, { num := 235, suffix := 0 }, { num := 236, suffix := 0 }, { num := 237, suffix := 0 }, { num := 238, suffix := 0 }, { num := 239, suffix := 0 }, { num := 240, suffix := 0 }, { num := 241, suffix := 0 }, { num := 242, suffix := 0 }, { num := 243, suffix := 0 }, { num := 244, suffix := 0 }, { num := 245, suffix := 0 }, { num := 246, suffix := 0 }, { num := 247, suffix := 0 }, { num := 248, suffix := 0 }, { num := 249, suffix := 0 }, { num := 250, suffix := 0 }, { num := 251, suffix := 0 }, { num := 252, suffix := 0 }, { num := 253, suffix := 0 }, { num := 254, suffix := 0 }, { num := 255, suffix := 0 }, { num := 256, suffix := 0 }, { num := 257, suffix := 0 }, { num := 258, suffix := 0 }, { num := 259, suffix := 0 }, { num := 260, suffix := 0 }, { num := 261, suffix := 0 }, { num := 262, suffix := 0 }, { num := 263, suffix := 0 }, { num := 264, suffix := 0 }, { num := 265, suffix := 0 }, { num := 266, suffix := 0 }, { num := 267, suffix := 0 }, { num := 268, suffix := 0 }, { num := 269, suffix := 0 }, { num := 270, suffix := 0 }, { num := 271, suffix := 0 }, { num := 272, suffix := 0 }, { num := 273, suffix := 0 }, { num := 274, suffix := 0 }, { num := 275, suffix := 0 }, { num := 276, suffix := 0 }, { num := 277, suffix := 0 }, { num := 278, suffix := 0 }, { num := 279, suffix := 0 }, { num := 280, suffix := 0 }, { num := 281, suffix := 0 }, { num := 282, suffix := 0 }, { num := 283, suffix := 0 }, { num := 284, suffix := 0 }, { num := 285, suffix := 0 }, { num := 286, suffix := 0 }, { num := 287, suffix := 0 }, { num := 288, suffix := 0 }, { num := 289, suffix := 0 }, { num := 290, suffix := 0 }, { num := 291, suffix := 0 }, { num := 292, suffix := 0 }, { num := 293, suffix := 0 }, { num := 294, suffix := 0 }, { num := 295, suffix := 0 }, { num := 296, suffix := 0 }, { num := 297, suffix := 0 }, { num := 298, suffix := 0 }, { num := 299, suffix := 0 }, { num := 300, suffix := 0 }, { num := 301, suffix := 0 }, { num := 302, suffix := 0 }, { num := 303, suffix := 0 }, { num := 304, suffix := 0 }, { num := 305, suffix := 0 }, { num := 306, suffix := 0 }, { num := 307, suffix := 0 }, { num := 308, suffix := 0 }, { num := 309, suffix := 0 }, { num := 310, suffix := 0 }, { num := 311, suffix := 0 }, { num := 312, suffix := 0 }, { num := 313, suffix := 0 }, { num := 314, suffix := 0 }, { num := 315, suffix := 0 }, { num := 316, suffix := 0 }, { num := 317, suffix := 0 }, { num := 318, suffix := 0 }, { num := 319, suffix := 0 }, { num := 320, suffix := 0 }, { num := 321, suffix := 0 }, { num := 322, suffix := 0 }, { num := 323, suffix := 0 }, { num := 324, suffix := 0 }, { num := 325, suffix := 0 }, { num := 326, suffix := 0 }, { num := 327, suffix := 0 }, { num := 328, suffix := 0 }, { num := 329, suffix := 0 }, { num := 330, suffix := 0 }, { num := 331, suffix := 0 }, { num := 332, suffix := 0 }, { num := 333, suffix := 0 }, { num := 334, suffix := 0 }, { num := 335, suffix := 0 }, { num := 336, suffix := 0 }, { num := 337, suffix := 0 }, { num := 338, suffix := 0 }, { num := 339, suffix := 0 }, { num := 340, suffix := 0 }, { num := 341, suffix := 0 }, { num := 342, suffix := 0 }, { num := 343, suffix := 0 }, { num := 344, suffix := 0 }, { num := 345, suffix := 0 }, { num := 346, suffix := 0 }, { num := 347, suffix := 0 }, { num := 348, suffix := 0 }, { num := 349, suffix := 0 }, { num := 350, suffix := 0 }, { num := 351, suffix := 0 }, { num := 352, suffix := 0 }, { num := 353, suffix := 0 }, { num := 354, suffix := 0 }, { num := 355, suffix := 0 }, { num := 356, suffix := 0 }, { num := 357, suffix := 0 }, { num := 358, suffix := 0 }, { num := 359, suffix := 0 }, { num := 360, suffix := 0 }, { num := 361, suffix := 0 }, { num := 362, suffix := 0 }, { num := 363, suffix := 0 }, { num := 364, suffix := 0 }, { num := 365, suffix := 0 }, { num := 366, suffix := 0 }, { num := 367, suffix := 0 }, { num := 368, suffix := 0 }, { num := 369, suffix := 0 }, { num := 370, suffix := 0 }, { num := 371, suffix := 0 }, { num := 372, suffix := 0 }, { num := 373, suffix := 0 }, { num := 374, suffix := 0 }, { num := 375, suffix := 0 }, { num := 376, suffix := 0 }, { num := 377, suffix := 0 }, { num := 378, suffix := 0 }, { num := 379, suffix := 0 }, { num := 380, suffix := 0 }, { num := 381, suffix := 0 }, { num := 382, suffix := 0 }, { num := 383, suffix := 0 }, { num := 384, suffix := 0 }, { num := 385, suffix := 0 }, { num := 386, suffix := 0 }, { num := 387, suffix := 0 }, { num := 388, suffix := 0 }, { num := 389, suffix := 0 }, { num := 390, suffix := 0 }, { num := 391, suffix := 0 }, { num := 392, suffix := 0 }, { num := 393, suffix := 0 }, { num := 394, suffix := 0 }, { num := 395, suffix := 0 }, { num := 396, suffix := 0 }, { num := 397, suffix := 0 }, { num := 398, suffix := 0 }, { num := 399, suffix := 0 }, { num := 400, suffix := 0 }, { num := 401, suffix := 0 }, { num := 402, suffix := 0 }, { num := 403, suffix := 0 }, { num := 404, suffix := 0 }, { num := 405, suffix := 0 }, { num := 406, suffix := 0 }, { num := 407, suffix := 0 }, { num := 408, suffix := 0 }, { num := 409, suffix := 0 }, { num := 410, suffix := 0 }, { num := 411, suffix := 0 }, { num := 412, suffix := 0 }, { num := 413, suffix := 0 }, { num := 414, suffix := 0 }, { num := 415, suffix := 0 }, { num := 416, suffix := 0 }, { num := 417, suffix := 0 }, { num := 418, suffix := 0 }, { num := 419, suffix := 0 }, { num := 420, suffix := 0 }, { num := 421, suffix := 0 }, { num := 422, suffix := 0 }, { num := 423, suffix := 0 }, { num := 424, suffix := 0 }, { num := 425, suffix := 0 }, { num := 426, suffix := 0 }, { num := 427, suffix := 0 }, { num := 428, suffix := 0 }, { num := 429, suffix := 0 }, { num := 430, suffix := 0 }, { num := 431, suffix := 0 }, { num := 432, suffix := 0 }, { num := 433, suffix := 0 }, { num := 434, suffix := 0 }, { num := 435, suffix := 0 }, { num := 436, suffix := 0 }, { num := 437, suffix := 0 }, { num := 438, suffix := 0 }, { num := 439, suffix := 0 }, { num := 440, suffix := 0 }, { num := 441, suffix := 0 }, { num := 442, suffix := 0 }, { num := 443, suffix := 0 }, { num := 444, suffix := 0 }, { num := 445, suffix := 0 }, { num := 446, suffix := 0 }, { num := 447, suffix := 0 }, { num := 448, suffix := 0 }, { num := 449, suffix := 0 }, { num := 450, suffix := 0 }, { num := 451, suffix := 0 }, { num := 452, suffix := 0 }, { num := 453, suffix := 0 }, { num := 454, suffix := 0 }, { num := 455, suffix := 0 }, { num := 456, suffix := 0 }, { num := 457, suffix := 0 }, { num := 458, suffix := 0 }, { num := 459, suffix := 0 }, { num := 460, suffix := 0 }, { num := 461, suffix := 0 }, { num := 462, suffix := 0 }, { num := 463, suffix := 0 }, { num := 464, suffix := 0 }, { num := 465, suffix := 0 }, { num := 466, suffix := 0 }, { num := 467, suffix := 0 }, { num := 468, suffix := 0 }, { num := 469, suffix := 0 }, { num := 470, suffix := 0 }, { num := 471, suffix := 0 }, { num := 472, suffix := 0 }, { num := 473, suffix := 0 }, { num := 474, suffix := 0 }, { num := 475, suffix := 0 }, { num := 476, suffix := 0 }, { num := 477, suffix := 0 }, { num := 478, suffix := 0 }, { num := 479, suffix := 0 }, { num := 480, suffix := 0 }, { num := 481, suffix := 0 }, { num := 482, suffix := 0 }, { num := 483, suffix := 0 }, { num := 484, suffix := 0 }, { num := 485, suffix := 0 }, { num := 486, suffix := 0 }, { num := 487, suffix := 0 }, { num := 488, suffix := 0 }, { num := 489, suffix := 0 }, { num := 490, suffix := 0 }, { num := 491, suffix := 0 }, { num := 492, suffix := 0 }, { num := 493, suffix := 0 }, { num := 494, suffix := 0 }, { num := 495, suffix := 0 }, { num := 496, suffix := 0 }, { num := 497, suffix := 0 }, { num := 498, suffix := 0 }, { num := 499, suffix := 0 }, { num := 500, suffix := 0 }, { num := 501, suffix := 0 }, { num := 502, suffix := 0 }, { num := 503, suffix := 0 }, { num := 504, suffix := 0 }, { num := 505, suffix := 0 }, { num := 506, suffix := 0 }, { num := 507, suffix := 0 }, { num := 508, suffix := 0 }, { num := 509, suffix := 0 }, { num := 510, suffix := 0 }, { num := 511, suffix := 0 }, { num := 512, suffix := 0 }, { num := 513, suffix := 0 }, { num := 514, suffix := 0 }, { num := 515, suffix := 0 }, { num := 516, suffix := 0 }, { num := 517, suffix := 0 }, { num := 518, suffix := 0 }, { num := 519, suffix := 0 }, { num := 520, suffix := 0 }, { num := 521, suffix := 0 }, { num := 522, suffix := 0 }, { num := 523, suffix := 0 }, { num := 524, suffix := 0 }, { num := 525, suffix := 0 }, { num := 526, suffix := 0 }, { num := 527, suffix := 0 }, { num := 528, suffix := 0 }, { num := 529, suffix := 0 }, { num := 530, suffix := 0 }, { num := 531, suffix := 0 }, { num := 532, suffix := 0 }, { num := 533, suffix := 0 }, { num := 534, suffix := 0 }, { num := 535, suffix := 0 }, { num := 536, suffix := 0 }, { num := 537, suffix := 0 }, { num := 538, suffix := 0 }, { num := 539, suffix := 0 }, { num := 540, suffix := 0 }, { num := 541, suffix := 0 }, { num := 542, suffix := 0 }, { num := 543, suffix := 0 }, { num := 544, suffix := 0 }, { num := 545, suffix := 0 }, { num := 546, suffix := 0 }, { num := 547, suffix := 0 }, { num := 548, suffix := 0 }, { num := 549, suffix := 0 }, { num := 550, suffix := 0 }, { num := 551, suffix := 0 }, { num := 552, suffix := 0 }, { num := 553, suffix := 0 }, { num := 554, suffix := 0 }, { num := 555, suffix := 0 }, { num := 556, suffix := 0 }, { num := 557, suffix := 0 }, { num := 558, suffix := 0 }, { num := 559, suffix := 0 }, { num := 560, suffix := 0 }, { num := 561, suffix := 0 }, { num := 562, suffix := 0 }, { num := 563, suffix := 0 }, { num := 564, suffix := 0 }, { num := 565, suffix := 0 }, { num := 566, suffix := 0 }, { num := 567, suffix := 0 }, { num := 568, suffix := 0 }, { num := 569, suffix := 0 }, { num := 570, suffix := 0 }, { num := 571, suffix := 0 }, { num := 572, suffix := 0 }, { num := 573, suffix := 0 }, { num := 574, suffix := 0 }, { num := 575, suffix := 0 }, { num := 576, suffix := 0 }, { num := 577, suffix := 0 }, { num := 578, suffix := 0 }, { num := 579, suffix := 0 }, { num := 580, suffix := 0 }, { num := 581, suffix := 0 }, { num := 582, suffix := 0 }, { num := 583, suffix := 0 }, { num := 584, suffix := 0 }, { num := 585, suffix := 0 }, { num := 586, suffix := 0 }, { num := 587, suffix := 0 }, { num := 588, suffix := 0 }, { num := 589, suffix := 0 }, { num := 590, suffix := 0 }, { num := 591, suffix := 0 }, { num := 592, suffix := 0 }, { num := 593, suffix := 0 }, { num := 594, suffix := 0 }, { num := 595, suffix := 0 }, { num := 596, suffix := 0 }, { num := 597, suffix := 0 }, { num := 598, suffix := 0 }, { num := 599, suffix := 0 }, { num := 600, suffix := 0 }, { num := 601, suffix := 0 }, { num := 602, suffix := 0 }, { num := 603, suffix := 0 }, { num := 604, suffix := 0 }, { num := 605, suffix := 0 }, { num := 606, suffix := 0 }, { num := 607, suffix := 0 }, { num := 608, suffix := 0 }, { num := 609, suffix := 0 }, { num := 610, suffix := 0 }, { num := 611, suffix := 0 }, { num := 612, suffix := 0 }, { num := 613, suffix := 0 }, { num := 614, suffix := 0 }, { num := 615, suffix := 0 }, { num := 616, suffix := 0 }, { num := 617, suffix := 0 }, { num := 618, suffix := 0 }, { num := 619, suffix := 0 }, { num := 620, suffix := 0 }, { num := 621, suffix := 0 }, { num := 622, suffix := 0 }, { num := 623, suffix := 0 }, { num := 624, suffix := 0 }]
-
-def patchKeyOpsUU1_2026 : List (Nat × Nat × PatchKind) := [
-  (3, 0, PatchKind.amend),
-  (8, 0, PatchKind.amend),
-  (37, 0, PatchKind.amend),
-  (49, 0, PatchKind.amend),
-  (66, 0, PatchKind.amend),
-  (69, 0, PatchKind.amend),
-  (76, 0, PatchKind.amend),
-  (77, 0, PatchKind.amend),
-  (82, 0, PatchKind.amend),
-  (83, 0, PatchKind.amend),
-  (84, 0, PatchKind.amend),
-  (90, 0, PatchKind.amend),
-  (91, 0, PatchKind.amend),
-  (95, 0, PatchKind.amend),
-  (99, 0, PatchKind.amend),
-  (100, 0, PatchKind.amend),
-  (101, 0, PatchKind.amend),
-  (103, 0, PatchKind.amend),
-  (120, 0, PatchKind.amend),
-  (121, 0, PatchKind.amend),
-  (132, 0, PatchKind.amend),
-  (136, 0, PatchKind.amend),
-  (196, 0, PatchKind.amend),
-  (243, 0, PatchKind.amend),
-  (251, 0, PatchKind.amend),
-  (263, 0, PatchKind.amend),
-  (264, 0, PatchKind.amend),
-  (281, 0, PatchKind.amend),
-  (295, 0, PatchKind.amend),
-  (296, 0, PatchKind.amend),
-  (297, 0, PatchKind.amend),
-  (299, 0, PatchKind.amend),
-  (300, 0, PatchKind.amend),
-  (332, 0, PatchKind.amend),
-  (375, 0, PatchKind.amend),
-  (398, 0, PatchKind.amend),
-  (407, 0, PatchKind.amend),
-  (455, 0, PatchKind.amend),
-  (457, 0, PatchKind.amend),
-  (473, 0, PatchKind.amend),
-  (521, 0, PatchKind.amend),
-  (597, 0, PatchKind.amend),
-  (605, 0, PatchKind.amend),
-  (606, 0, PatchKind.amend),
-  (609, 0, PatchKind.amend),
-  (610, 0, PatchKind.amend),
-  (613, 0, PatchKind.amend),
-  (622, 0, PatchKind.amend),
-  (599, 1, PatchKind.insert),
-  (615, 0, PatchKind.delete),
-  (616, 0, PatchKind.delete)
+noncomputable def provs2023 : List ProvisionMask := [
+  ⟨64,6,0,false,0,[],0⟩,
+  ⟨128,14,0,false,0,[],0⟩,
+  ⟨192,254,0,false,0,[],0⟩,
+  ⟨256,0,0,false,14,[],0⟩,
+  ⟨320,0,0,false,1022,[],0⟩,
+  ⟨384,0,0,false,0,[],0⟩,
+  ⟨448,0,0,false,0,[],0⟩,
+  ⟨512,62,0,false,0,[],0⟩,
+  ⟨576,0,0,false,0,[],0⟩,
+  ⟨640,0,0,false,0,[],0⟩,
+  ⟨704,0,0,false,0,[],0⟩,
+  ⟨768,14,0,false,0,[],0⟩,
+  ⟨832,62,0,false,0,[],0⟩,
+  ⟨896,0,0,false,6,[],0⟩,
+  ⟨960,62,0,false,0,[],0⟩,
+  ⟨1024,0,0,false,0,[],0⟩,
+  ⟨1088,62,0,false,6,[(2,6)],0⟩,
+  ⟨1152,6,0,false,6,[(1,6)],0⟩,
+  ⟨1216,0,0,false,0,[],0⟩,
+  ⟨1280,0,0,false,30,[],0⟩,
+  ⟨1344,62,0,false,6,[(1,6)],0⟩,
+  ⟨1408,0,0,false,0,[],0⟩,
+  ⟨1472,14,0,false,6,[(1,6)],0⟩,
+  ⟨1536,6,0,false,0,[],0⟩,
+  ⟨1600,30,0,false,0,[],0⟩,
+  ⟨1664,14,0,false,0,[],0⟩,
+  ⟨1728,0,0,false,0,[],0⟩,
+  ⟨1792,6,0,false,0,[],0⟩,
+  ⟨1856,6,0,false,6,[(1,6)],0⟩,
+  ⟨1920,6,0,false,0,[],0⟩,
+  ⟨1984,0,0,false,0,[],0⟩,
+  ⟨2048,0,0,false,0,[],0⟩,
+  ⟨2112,0,0,false,0,[],0⟩,
+  ⟨2176,0,0,false,0,[],0⟩,
+  ⟨2240,0,0,false,0,[],0⟩,
+  ⟨2304,6,0,false,0,[],0⟩,
+  ⟨2368,0,0,false,6,[],0⟩,
+  ⟨2432,0,0,false,0,[],0⟩,
+  ⟨2496,0,0,false,0,[],0⟩,
+  ⟨2560,0,0,false,0,[],0⟩,
+  ⟨2624,0,0,false,6,[],0⟩,
+  ⟨2688,0,0,false,6,[],0⟩,
+  ⟨2752,0,0,false,0,[],0⟩,
+  ⟨2816,0,0,false,0,[],0⟩,
+  ⟨2880,6,0,false,0,[],0⟩,
+  ⟨2944,0,0,false,0,[],0⟩,
+  ⟨3008,0,0,false,0,[],0⟩,
+  ⟨3072,0,0,false,62,[],0⟩,
+  ⟨3136,0,0,false,0,[],0⟩,
+  ⟨3200,0,0,false,0,[],0⟩,
+  ⟨3264,0,0,false,30,[],0⟩,
+  ⟨3328,0,0,false,0,[],0⟩,
+  ⟨3392,6,0,false,0,[],0⟩,
+  ⟨3456,6,0,false,4094,[(1,4094)],0⟩,
+  ⟨3520,0,0,false,0,[],0⟩,
+  ⟨3584,0,0,false,2046,[],0⟩,
+  ⟨3648,0,0,false,0,[],0⟩,
+  ⟨3712,0,0,false,14,[],0⟩,
+  ⟨3776,0,0,false,0,[],0⟩,
+  ⟨3840,6,0,false,0,[],0⟩,
+  ⟨3904,6,0,false,0,[],0⟩,
+  ⟨3968,6,0,false,0,[],0⟩,
+  ⟨4032,0,0,false,0,[],0⟩,
+  ⟨4096,0,0,false,14,[],0⟩,
+  ⟨4160,6,0,false,62,[(1,62)],0⟩,
+  ⟨4224,62,0,false,126,[(1,126)],0⟩,
+  ⟨4288,0,0,false,0,[],0⟩,
+  ⟨4352,30,0,false,0,[],0⟩,
+  ⟨4416,6,0,false,0,[],0⟩,
+  ⟨4480,6,0,false,65534,[(1,65534),(2,30)],0⟩,
+  ⟨4544,30,0,false,14,[(2,14)],0⟩,
+  ⟨4608,62,0,false,0,[],0⟩,
+  ⟨4672,62,0,false,6,[(1,6)],0⟩,
+  ⟨4736,14,0,false,0,[],0⟩,
+  ⟨4800,0,0,false,0,[],0⟩,
+  ⟨4864,254,0,false,6,[(3,6)],0⟩,
+  ⟨4928,6,0,false,0,[],0⟩,
+  ⟨4992,6,0,false,0,[],0⟩,
+  ⟨5056,6,0,false,510,[(1,510)],0⟩,
+  ⟨5120,6,0,false,0,[],0⟩,
+  ⟨5184,14,0,false,0,[],0⟩,
+  ⟨5248,30,0,false,14,[(2,14),(4,6)],0⟩,
+  ⟨5312,6,0,false,0,[],0⟩,
+  ⟨5376,0,0,false,0,[],0⟩,
+  ⟨5440,1022,0,false,254,[(2,254),(7,14),(9,14)],0⟩,
+  ⟨5504,0,0,false,254,[],0⟩,
+  ⟨5568,0,0,false,14,[],0⟩,
+  ⟨5632,0,0,false,6,[],0⟩,
+  ⟨5696,0,0,false,14,[],0⟩,
+  ⟨5760,14,0,false,14,[(1,14)],0⟩,
+  ⟨5824,0,0,false,126,[],0⟩,
+  ⟨5888,14,0,false,0,[],0⟩,
+  ⟨5952,6,0,false,0,[],0⟩,
+  ⟨6016,6,0,false,0,[],0⟩,
+  ⟨6080,62,0,false,14,[(2,14)],0⟩,
+  ⟨6144,30,0,false,0,[],0⟩,
+  ⟨6208,0,0,false,0,[],0⟩,
+  ⟨6272,0,0,false,0,[],0⟩,
+  ⟨6336,30,0,false,0,[],0⟩,
+  ⟨6400,126,0,false,6,[(1,6)],0⟩,
+  ⟨6464,0,0,false,0,[],0⟩,
+  ⟨6528,0,0,false,0,[],0⟩,
+  ⟨6592,14,0,false,62,[(1,62),(2,62)],0⟩,
+  ⟨6656,0,0,false,0,[],0⟩,
+  ⟨6720,6,0,false,14,[(1,6),(2,14)],0⟩,
+  ⟨6784,6,0,false,14,[(1,14)],0⟩,
+  ⟨6848,0,0,false,0,[],0⟩,
+  ⟨6912,0,0,false,0,[],0⟩,
+  ⟨6976,0,0,false,0,[],0⟩,
+  ⟨7040,14,0,false,0,[],0⟩,
+  ⟨7104,0,0,false,0,[],0⟩,
+  ⟨7168,0,0,false,0,[],0⟩,
+  ⟨7232,14,0,false,254,[(1,254)],0⟩,
+  ⟨7296,0,0,false,6,[],0⟩,
+  ⟨7360,0,0,false,62,[],0⟩,
+  ⟨7424,0,0,false,6,[],0⟩,
+  ⟨7488,0,0,false,0,[],0⟩,
+  ⟨7552,0,0,false,6,[],0⟩,
+  ⟨7616,0,0,false,0,[],0⟩,
+  ⟨7680,14,0,false,8190,[(1,8190)],0⟩,
+  ⟨7744,6,0,false,14,[(2,14)],0⟩,
+  ⟨7808,30,0,false,0,[],0⟩,
+  ⟨7872,0,0,false,14,[],0⟩,
+  ⟨7936,0,0,false,0,[],0⟩,
+  ⟨8000,6,0,false,0,[],0⟩,
+  ⟨8064,6,0,false,0,[],0⟩,
+  ⟨8128,6,0,false,0,[],0⟩,
+  ⟨8192,14,0,false,0,[],0⟩,
+  ⟨8256,0,0,false,14,[],0⟩,
+  ⟨8320,6,0,false,14,[(1,14)],0⟩,
+  ⟨8384,6,0,false,0,[],0⟩,
+  ⟨8448,6,0,false,510,[(1,510)],0⟩,
+  ⟨8512,14,0,false,0,[],0⟩,
+  ⟨8576,0,0,false,0,[],0⟩,
+  ⟨8640,0,0,false,6,[],0⟩,
+  ⟨8704,6,0,false,62,[(1,62)],0⟩,
+  ⟨8768,0,0,false,6,[],0⟩,
+  ⟨8832,14,0,false,0,[],0⟩,
+  ⟨8896,0,0,false,0,[],0⟩,
+  ⟨8960,0,0,false,30,[],0⟩,
+  ⟨9024,0,0,false,0,[],0⟩,
+  ⟨9088,30,0,false,0,[],0⟩,
+  ⟨9152,30,0,false,6,[(4,6)],0⟩,
+  ⟨9216,0,0,false,0,[],0⟩,
+  ⟨9280,0,0,false,0,[],0⟩,
+  ⟨9344,0,0,false,0,[],0⟩,
+  ⟨9408,0,0,false,0,[],0⟩,
+  ⟨9472,0,0,false,0,[],0⟩,
+  ⟨9536,0,0,false,0,[],0⟩,
+  ⟨9600,0,0,false,0,[],0⟩,
+  ⟨9664,0,0,false,0,[],0⟩,
+  ⟨9728,0,0,false,0,[],0⟩,
+  ⟨9792,0,0,false,0,[],0⟩,
+  ⟨9856,0,0,false,254,[],0⟩,
+  ⟨9920,0,0,false,510,[],0⟩,
+  ⟨9984,0,0,false,0,[],0⟩,
+  ⟨10048,0,0,false,0,[],0⟩,
+  ⟨10112,0,0,false,0,[],0⟩,
+  ⟨10176,0,0,false,0,[],0⟩,
+  ⟨10240,0,0,false,0,[],0⟩,
+  ⟨10304,0,0,false,0,[],0⟩,
+  ⟨10368,0,0,false,0,[],0⟩,
+  ⟨10432,0,0,false,0,[],0⟩,
+  ⟨10496,0,0,false,0,[],0⟩,
+  ⟨10560,0,0,false,0,[],0⟩,
+  ⟨10624,0,0,false,0,[],0⟩,
+  ⟨10688,0,0,false,0,[],0⟩,
+  ⟨10752,0,0,false,0,[],0⟩,
+  ⟨10816,0,0,false,0,[],0⟩,
+  ⟨10880,0,0,false,0,[],0⟩,
+  ⟨10944,0,0,false,0,[],0⟩,
+  ⟨11008,0,0,false,0,[],0⟩,
+  ⟨11072,0,0,false,0,[],0⟩,
+  ⟨11136,0,0,false,0,[],0⟩,
+  ⟨11200,0,0,false,0,[],0⟩,
+  ⟨11264,0,0,false,0,[],0⟩,
+  ⟨11328,0,0,false,0,[],0⟩,
+  ⟨11392,0,0,false,0,[],0⟩,
+  ⟨11456,0,0,false,0,[],0⟩,
+  ⟨11520,0,0,false,0,[],0⟩,
+  ⟨11584,0,0,false,0,[],0⟩,
+  ⟨11648,0,0,false,0,[],0⟩,
+  ⟨11712,0,0,false,0,[],0⟩,
+  ⟨11776,0,0,false,0,[],0⟩,
+  ⟨11840,0,0,false,0,[],0⟩,
+  ⟨11904,0,0,false,0,[],0⟩,
+  ⟨11968,0,0,false,0,[],0⟩,
+  ⟨12032,126,0,false,0,[],0⟩,
+  ⟨12096,0,0,false,6,[],0⟩,
+  ⟨12160,6,0,false,14,[(2,14)],0⟩,
+  ⟨12224,0,0,false,0,[],0⟩,
+  ⟨12288,0,0,false,0,[],0⟩,
+  ⟨12352,6,0,false,0,[],0⟩,
+  ⟨12416,6,0,false,6,[(1,6)],0⟩,
+  ⟨12480,6,0,false,14,[(1,14)],0⟩,
+  ⟨12544,6,0,false,0,[],0⟩,
+  ⟨12608,0,0,false,0,[],0⟩,
+  ⟨12672,0,0,false,0,[],0⟩,
+  ⟨12736,6,0,false,0,[],0⟩,
+  ⟨12800,0,0,false,6,[],0⟩,
+  ⟨12864,0,0,false,0,[],0⟩,
+  ⟨12928,0,0,false,30,[],0⟩,
+  ⟨12992,6,0,false,14,[(1,14)],0⟩,
+  ⟨13056,0,0,false,0,[],0⟩,
+  ⟨13120,0,0,false,0,[],0⟩,
+  ⟨13184,0,0,false,6,[],0⟩,
+  ⟨13248,0,0,false,0,[],0⟩,
+  ⟨13312,0,0,false,14,[],0⟩,
+  ⟨13376,0,0,false,0,[],0⟩,
+  ⟨13440,0,0,false,14,[],0⟩,
+  ⟨13504,0,0,false,0,[],0⟩,
+  ⟨13568,14,0,false,6,[(2,6),(3,6)],0⟩,
+  ⟨13632,0,0,false,6,[],0⟩,
+  ⟨13696,0,0,false,6,[],0⟩,
+  ⟨13760,0,0,false,0,[],0⟩,
+  ⟨13824,0,0,false,0,[],0⟩,
+  ⟨13888,0,0,false,0,[],0⟩,
+  ⟨13952,6,0,false,0,[],0⟩,
+  ⟨14016,0,0,false,0,[],0⟩,
+  ⟨14080,6,0,false,0,[],0⟩,
+  ⟨14144,0,0,false,0,[],0⟩,
+  ⟨14208,0,0,false,0,[],0⟩,
+  ⟨14272,0,0,false,0,[],0⟩,
+  ⟨14336,0,0,false,0,[],0⟩,
+  ⟨14400,0,0,false,0,[],0⟩,
+  ⟨14464,0,0,false,0,[],0⟩,
+  ⟨14528,0,0,false,0,[],0⟩,
+  ⟨14592,6,0,false,0,[],0⟩,
+  ⟨14656,6,0,false,0,[],0⟩,
+  ⟨14720,0,0,false,0,[],0⟩,
+  ⟨14784,0,0,false,0,[],0⟩,
+  ⟨14848,0,0,false,0,[],0⟩,
+  ⟨14912,0,0,false,0,[],0⟩,
+  ⟨14976,0,0,false,0,[],0⟩,
+  ⟨15040,0,0,false,30,[],0⟩,
+  ⟨15104,0,0,false,0,[],0⟩,
+  ⟨15168,0,0,false,14,[],0⟩,
+  ⟨15232,0,0,false,0,[],0⟩,
+  ⟨15296,0,0,false,6,[],0⟩,
+  ⟨15360,30,0,false,0,[],0⟩,
+  ⟨15424,30,0,false,0,[],0⟩,
+  ⟨15488,0,0,false,0,[],0⟩,
+  ⟨15552,6,0,false,0,[],0⟩,
+  ⟨15616,0,0,false,0,[],0⟩,
+  ⟨15680,0,0,false,0,[],0⟩,
+  ⟨15744,0,0,false,6,[],0⟩,
+  ⟨15808,0,0,false,0,[],0⟩,
+  ⟨15872,14,0,false,0,[],0⟩,
+  ⟨15936,0,0,false,0,[],0⟩,
+  ⟨16000,6,0,false,0,[],0⟩,
+  ⟨16064,6,0,false,0,[],0⟩,
+  ⟨16128,6,0,false,0,[],0⟩,
+  ⟨16192,0,0,false,0,[],0⟩,
+  ⟨16256,6,0,false,14,[(1,14)],0⟩,
+  ⟨16320,0,0,false,0,[],0⟩,
+  ⟨16384,0,0,false,0,[],0⟩,
+  ⟨16448,30,0,false,0,[],0⟩,
+  ⟨16512,14,0,false,0,[],0⟩,
+  ⟨16576,0,0,false,14,[],0⟩,
+  ⟨16640,30,0,false,0,[],0⟩,
+  ⟨16704,6,0,false,0,[],0⟩,
+  ⟨16768,62,0,false,0,[],0⟩,
+  ⟨16832,6,0,false,0,[],0⟩,
+  ⟨16896,0,0,false,0,[],0⟩,
+  ⟨16960,0,0,false,6,[],0⟩,
+  ⟨17024,0,0,false,0,[],0⟩,
+  ⟨17088,0,0,false,0,[],0⟩,
+  ⟨17152,0,0,false,0,[],0⟩,
+  ⟨17216,0,0,false,0,[],0⟩,
+  ⟨17280,0,0,false,0,[],0⟩,
+  ⟨17344,0,0,false,0,[],0⟩,
+  ⟨17408,14,0,false,0,[],0⟩,
+  ⟨17472,0,0,false,0,[],0⟩,
+  ⟨17536,6,0,false,0,[],0⟩,
+  ⟨17600,0,0,false,6,[],0⟩,
+  ⟨17664,0,0,false,0,[],0⟩,
+  ⟨17728,0,0,false,6,[],0⟩,
+  ⟨17792,14,0,false,62,[(1,62),(2,6),(3,14)],0⟩,
+  ⟨17856,6,0,false,0,[],0⟩,
+  ⟨17920,14,0,false,30,[(1,30)],0⟩,
+  ⟨17984,0,0,false,0,[],0⟩,
+  ⟨18048,14,0,false,6,[(1,6)],0⟩,
+  ⟨18112,0,0,false,0,[],0⟩,
+  ⟨18176,0,0,false,0,[],0⟩,
+  ⟨18240,0,0,false,6,[],0⟩,
+  ⟨18304,0,0,false,0,[],0⟩,
+  ⟨18368,0,0,false,6,[],0⟩,
+  ⟨18432,0,0,false,0,[],0⟩,
+  ⟨18496,14,0,false,6,[(1,6)],0⟩,
+  ⟨18560,0,0,false,0,[],0⟩,
+  ⟨18624,6,0,false,0,[],0⟩,
+  ⟨18688,6,0,false,0,[],0⟩,
+  ⟨18752,30,0,false,0,[],0⟩,
+  ⟨18816,0,0,false,6,[],0⟩,
+  ⟨18880,14,0,false,6,[(1,6)],0⟩,
+  ⟨18944,0,0,false,0,[],0⟩,
+  ⟨19008,0,0,false,0,[],0⟩,
+  ⟨19072,0,0,false,0,[],0⟩,
+  ⟨19136,0,0,false,0,[],0⟩,
+  ⟨19200,0,0,false,14,[],0⟩,
+  ⟨19264,6,0,false,0,[],0⟩,
+  ⟨19328,6,0,false,0,[],0⟩,
+  ⟨19392,14,0,false,0,[],0⟩,
+  ⟨19456,0,0,false,0,[],0⟩,
+  ⟨19520,6,0,false,0,[],0⟩,
+  ⟨19584,0,0,false,0,[],0⟩,
+  ⟨19648,6,0,false,0,[],0⟩,
+  ⟨19712,14,0,false,0,[],0⟩,
+  ⟨19776,0,0,false,0,[],0⟩,
+  ⟨19840,0,0,false,0,[],0⟩,
+  ⟨19904,0,0,false,0,[],0⟩,
+  ⟨19968,0,0,false,0,[],0⟩,
+  ⟨20032,0,0,false,0,[],0⟩,
+  ⟨20096,0,0,false,0,[],0⟩,
+  ⟨20160,0,0,false,6,[],0⟩,
+  ⟨20224,6,0,false,0,[],0⟩,
+  ⟨20288,0,0,false,0,[],0⟩,
+  ⟨20352,0,0,false,0,[],0⟩,
+  ⟨20416,0,0,false,30,[],0⟩,
+  ⟨20480,0,0,false,14,[],0⟩,
+  ⟨20544,0,0,false,14,[],0⟩,
+  ⟨20608,0,0,false,14,[],0⟩,
+  ⟨20672,14,0,false,0,[],0⟩,
+  ⟨20736,14,0,false,0,[],0⟩,
+  ⟨20800,0,0,false,30,[],0⟩,
+  ⟨20864,0,0,false,30,[],0⟩,
+  ⟨20928,0,0,false,14,[],0⟩,
+  ⟨20992,0,0,false,14,[],0⟩,
+  ⟨21056,0,0,false,14,[],0⟩,
+  ⟨21120,0,0,false,14,[],0⟩,
+  ⟨21184,0,0,false,0,[],0⟩,
+  ⟨21248,14,0,false,0,[],0⟩,
+  ⟨21312,0,0,false,1022,[],0⟩,
+  ⟨21376,0,0,false,30,[],0⟩,
+  ⟨21440,0,0,false,0,[],0⟩,
+  ⟨21504,0,0,false,62,[],0⟩,
+  ⟨21568,14,0,false,6,[(1,6)],0⟩,
+  ⟨21632,6,0,false,14,[(1,14)],0⟩,
+  ⟨21696,0,0,false,126,[],0⟩,
+  ⟨21760,6,0,false,6,[(1,6)],0⟩,
+  ⟨21824,0,0,false,0,[],0⟩,
+  ⟨21888,14,0,false,0,[],0⟩,
+  ⟨21952,14,0,false,0,[],0⟩,
+  ⟨22016,0,0,false,0,[],0⟩,
+  ⟨22080,0,0,false,6,[],0⟩,
+  ⟨22144,6,0,false,0,[],0⟩,
+  ⟨22208,0,0,false,0,[],0⟩,
+  ⟨22272,0,0,false,0,[],0⟩,
+  ⟨22336,0,0,false,14,[],0⟩,
+  ⟨22400,0,0,false,0,[],0⟩,
+  ⟨22464,0,0,false,0,[],0⟩,
+  ⟨22528,0,0,false,0,[],0⟩,
+  ⟨22592,0,0,false,0,[],0⟩,
+  ⟨22656,0,0,false,0,[],0⟩,
+  ⟨22720,0,0,false,0,[],0⟩,
+  ⟨22784,0,0,false,0,[],0⟩,
+  ⟨22848,0,0,false,0,[],0⟩,
+  ⟨22912,6,0,false,0,[],0⟩,
+  ⟨22976,6,0,false,6,[(1,6)],0⟩,
+  ⟨23040,0,0,false,0,[],0⟩,
+  ⟨23104,0,0,false,0,[],0⟩,
+  ⟨23168,0,0,false,0,[],0⟩,
+  ⟨23232,0,0,false,0,[],0⟩,
+  ⟨23296,14,0,false,0,[],0⟩,
+  ⟨23360,0,0,false,6,[],0⟩,
+  ⟨23424,0,0,false,0,[],0⟩,
+  ⟨23488,0,0,false,0,[],0⟩,
+  ⟨23552,0,0,false,0,[],0⟩,
+  ⟨23616,0,0,false,0,[],0⟩,
+  ⟨23680,0,0,false,0,[],0⟩,
+  ⟨23744,0,0,false,0,[],0⟩,
+  ⟨23808,6,0,false,14,[(1,14)],0⟩,
+  ⟨23872,14,0,false,0,[],0⟩,
+  ⟨23936,0,0,false,0,[],0⟩,
+  ⟨24000,14,0,false,0,[],0⟩,
+  ⟨24064,0,0,false,0,[],0⟩,
+  ⟨24128,0,0,false,6,[],0⟩,
+  ⟨24192,0,0,false,0,[],0⟩,
+  ⟨24256,0,0,false,0,[],0⟩,
+  ⟨24320,6,0,false,0,[],0⟩,
+  ⟨24384,6,0,false,0,[],0⟩,
+  ⟨24448,0,0,false,6,[],0⟩,
+  ⟨24512,0,0,false,14,[],0⟩,
+  ⟨24576,6,0,false,14,[(1,14)],0⟩,
+  ⟨24640,6,0,false,30,[(1,30)],0⟩,
+  ⟨24704,6,0,false,6,[(1,6)],0⟩,
+  ⟨24768,6,0,false,6,[(1,6)],0⟩,
+  ⟨24832,14,0,false,14,[(1,14)],0⟩,
+  ⟨24896,0,0,false,6,[],0⟩,
+  ⟨24960,6,0,false,0,[],0⟩,
+  ⟨25024,6,0,false,0,[],0⟩,
+  ⟨25088,6,0,false,254,[(1,254)],0⟩,
+  ⟨25152,6,0,false,0,[],0⟩,
+  ⟨25216,0,0,false,0,[],0⟩,
+  ⟨25280,14,0,false,0,[],0⟩,
+  ⟨25344,0,0,false,6,[],0⟩,
+  ⟨25408,0,0,false,6,[],0⟩,
+  ⟨25472,6,0,false,6,[(1,6)],0⟩,
+  ⟨25536,0,0,false,6,[],0⟩,
+  ⟨25600,0,0,false,6,[],0⟩,
+  ⟨25664,0,0,false,0,[],0⟩,
+  ⟨25728,6,0,false,6,[(1,6)],0⟩,
+  ⟨25792,0,0,false,0,[],0⟩,
+  ⟨25856,0,0,false,0,[],0⟩,
+  ⟨25920,0,0,false,0,[],0⟩,
+  ⟨25984,0,0,false,6,[],0⟩,
+  ⟨26048,6,0,false,0,[],0⟩,
+  ⟨26112,0,0,false,0,[],0⟩,
+  ⟨26176,0,0,false,0,[],0⟩,
+  ⟨26240,14,0,false,0,[],0⟩,
+  ⟨26304,30,0,false,6,[(2,6)],0⟩,
+  ⟨26368,30,0,false,6,[(2,6)],0⟩,
+  ⟨26432,0,0,false,0,[],0⟩,
+  ⟨26496,6,0,false,14,[(1,14)],0⟩,
+  ⟨26560,0,0,false,6,[],0⟩,
+  ⟨26624,6,0,false,0,[],0⟩,
+  ⟨26688,0,0,false,0,[],0⟩,
+  ⟨26752,6,0,false,6,[(2,6)],0⟩,
+  ⟨26816,6,0,false,0,[],0⟩,
+  ⟨26880,0,0,false,0,[],0⟩,
+  ⟨26944,0,0,false,0,[],0⟩,
+  ⟨27008,6,0,false,0,[],0⟩,
+  ⟨27072,0,0,false,0,[],0⟩,
+  ⟨27136,62,0,false,6,[(4,6)],0⟩,
+  ⟨27200,6,0,false,0,[],0⟩,
+  ⟨27264,6,0,false,14,[(1,14)],0⟩,
+  ⟨27328,0,0,false,0,[],0⟩,
+  ⟨27392,14,0,false,6,[(3,6)],0⟩,
+  ⟨27456,14,0,false,6,[(2,6)],0⟩,
+  ⟨27520,0,0,false,0,[],0⟩,
+  ⟨27584,0,0,false,0,[],0⟩,
+  ⟨27648,0,0,false,0,[],0⟩,
+  ⟨27712,14,0,false,0,[],0⟩,
+  ⟨27776,14,0,false,6,[(2,6)],0⟩,
+  ⟨27840,14,0,false,0,[],0⟩,
+  ⟨27904,0,0,false,0,[],0⟩,
+  ⟨27968,6,0,false,0,[],0⟩,
+  ⟨28032,0,0,false,0,[],0⟩,
+  ⟨28096,30,0,false,0,[],0⟩,
+  ⟨28160,0,0,false,0,[],0⟩,
+  ⟨28224,6,0,false,0,[],0⟩,
+  ⟨28288,0,0,false,0,[],0⟩,
+  ⟨28352,6,0,false,0,[],0⟩,
+  ⟨28416,6,0,false,0,[],0⟩,
+  ⟨28480,0,0,false,0,[],0⟩,
+  ⟨28544,30,0,false,0,[],0⟩,
+  ⟨28608,14,0,false,0,[],0⟩,
+  ⟨28672,6,0,false,6,[(1,6)],0⟩,
+  ⟨28736,6,0,false,126,[(1,126)],0⟩,
+  ⟨28800,0,0,false,0,[],0⟩,
+  ⟨28864,0,0,false,0,[],0⟩,
+  ⟨28928,6,0,false,0,[],0⟩,
+  ⟨28992,6,0,false,0,[],0⟩,
+  ⟨29056,62,0,false,0,[],0⟩,
+  ⟨29120,6,0,false,0,[],0⟩,
+  ⟨29184,0,0,false,0,[],0⟩,
+  ⟨29248,0,0,false,0,[],0⟩,
+  ⟨29312,14,0,false,0,[],0⟩,
+  ⟨29376,0,0,false,0,[],0⟩,
+  ⟨29440,14,0,false,6,[(3,6)],0⟩,
+  ⟨29504,0,0,false,0,[],0⟩,
+  ⟨29568,0,0,false,0,[],0⟩,
+  ⟨29632,6,0,false,0,[],0⟩,
+  ⟨29696,14,0,false,6,[(1,6)],0⟩,
+  ⟨29760,14,0,false,0,[],0⟩,
+  ⟨29824,62,0,false,0,[],0⟩,
+  ⟨29888,14,0,false,0,[],0⟩,
+  ⟨29952,6,0,false,0,[],0⟩,
+  ⟨30016,6,0,false,0,[],0⟩,
+  ⟨30080,0,0,false,14,[],0⟩,
+  ⟨30144,14,0,false,0,[],0⟩,
+  ⟨30208,0,0,false,6,[],0⟩,
+  ⟨30272,4094,0,false,30,[(2,30),(3,14)],0⟩,
+  ⟨30336,14,0,false,0,[],0⟩,
+  ⟨30400,6,0,false,0,[],0⟩,
+  ⟨30464,0,0,false,0,[],0⟩,
+  ⟨30528,6,0,false,254,[(1,254)],0⟩,
+  ⟨30592,0,0,false,0,[],0⟩,
+  ⟨30656,30,0,false,30,[(2,30)],0⟩,
+  ⟨30720,0,0,false,0,[],0⟩,
+  ⟨30784,14,0,false,0,[],0⟩,
+  ⟨30848,6,0,false,6,[(1,6)],0⟩,
+  ⟨30912,6,0,false,6,[(1,6)],0⟩,
+  ⟨30976,0,0,false,0,[],0⟩,
+  ⟨31040,0,0,false,0,[],0⟩,
+  ⟨31104,0,0,false,0,[],0⟩,
+  ⟨31168,0,0,false,0,[],0⟩,
+  ⟨31232,0,0,false,0,[],0⟩,
+  ⟨31296,0,0,false,0,[],0⟩,
+  ⟨31360,0,0,false,0,[],0⟩,
+  ⟨31424,6,0,false,0,[],0⟩,
+  ⟨31488,0,0,false,0,[],0⟩,
+  ⟨31552,0,0,false,6,[],0⟩,
+  ⟨31616,0,0,false,6,[],0⟩,
+  ⟨31680,0,0,false,0,[],0⟩,
+  ⟨31744,0,0,false,0,[],0⟩,
+  ⟨31808,0,0,false,0,[],0⟩,
+  ⟨31872,0,0,false,0,[],0⟩,
+  ⟨31936,0,0,false,14,[],0⟩,
+  ⟨32000,0,0,false,0,[],0⟩,
+  ⟨32064,0,0,false,0,[],0⟩,
+  ⟨32128,0,0,false,126,[],0⟩,
+  ⟨32192,14,0,false,0,[],0⟩,
+  ⟨32256,0,0,false,0,[],0⟩,
+  ⟨32320,0,0,false,0,[],0⟩,
+  ⟨32384,0,0,false,0,[],0⟩,
+  ⟨32448,0,0,false,0,[],0⟩,
+  ⟨32512,0,0,false,0,[],0⟩,
+  ⟨32576,0,0,false,14,[],0⟩,
+  ⟨32640,0,0,false,0,[],0⟩,
+  ⟨32704,0,0,false,14,[],0⟩,
+  ⟨32768,0,0,false,30,[],0⟩,
+  ⟨32832,0,0,false,0,[],0⟩,
+  ⟨32896,0,0,false,6,[],0⟩,
+  ⟨32960,0,0,false,0,[],0⟩,
+  ⟨33024,0,0,false,14,[],0⟩,
+  ⟨33088,0,0,false,0,[],0⟩,
+  ⟨33152,0,0,false,0,[],0⟩,
+  ⟨33216,0,0,false,6,[],0⟩,
+  ⟨33280,6,0,false,30,[(1,30)],0⟩,
+  ⟨33344,6,0,false,0,[],0⟩,
+  ⟨33408,0,0,false,0,[],0⟩,
+  ⟨33472,0,0,false,0,[],0⟩,
+  ⟨33536,0,0,false,0,[],0⟩,
+  ⟨33600,0,0,false,0,[],0⟩,
+  ⟨33664,0,0,false,0,[],0⟩,
+  ⟨33728,0,0,false,0,[],0⟩,
+  ⟨33792,6,0,false,0,[],0⟩,
+  ⟨33856,0,0,false,0,[],0⟩,
+  ⟨33920,0,0,false,0,[],0⟩,
+  ⟨33984,6,0,false,0,[],0⟩,
+  ⟨34048,6,0,false,6,[(1,6)],0⟩,
+  ⟨34112,0,0,false,0,[],0⟩,
+  ⟨34176,0,0,false,0,[],0⟩,
+  ⟨34240,0,0,false,6,[],0⟩,
+  ⟨34304,0,0,false,6,[],0⟩,
+  ⟨34368,0,0,false,30,[],0⟩,
+  ⟨34432,0,0,false,0,[],0⟩,
+  ⟨34496,6,0,false,0,[],0⟩,
+  ⟨34560,0,0,false,0,[],0⟩,
+  ⟨34624,0,0,false,0,[],0⟩,
+  ⟨34688,0,0,false,0,[],0⟩,
+  ⟨34752,6,0,false,0,[],0⟩,
+  ⟨34816,0,0,false,6,[],0⟩,
+  ⟨34880,0,0,false,6,[],0⟩,
+  ⟨34944,6,0,false,0,[],0⟩,
+  ⟨35008,0,0,false,0,[],0⟩,
+  ⟨35072,0,0,false,0,[],0⟩,
+  ⟨35136,0,0,false,0,[],0⟩,
+  ⟨35200,0,0,false,0,[],0⟩,
+  ⟨35264,0,0,false,6,[],0⟩,
+  ⟨35328,0,0,false,0,[],0⟩,
+  ⟨35392,6,0,false,14,[(1,6),(2,14)],0⟩,
+  ⟨35456,6,0,false,14,[(2,14)],0⟩,
+  ⟨35520,0,0,false,0,[],0⟩,
+  ⟨35584,6,0,false,14,[(1,14)],0⟩,
+  ⟨35648,0,0,false,0,[],0⟩,
+  ⟨35712,0,0,false,30,[],0⟩,
+  ⟨35776,0,0,false,0,[],0⟩,
+  ⟨35840,0,0,false,0,[],0⟩,
+  ⟨35904,0,0,false,0,[],0⟩,
+  ⟨35968,6,0,false,0,[],0⟩,
+  ⟨36032,0,0,false,0,[],0⟩,
+  ⟨36096,0,0,false,0,[],0⟩,
+  ⟨36160,0,0,false,0,[],0⟩,
+  ⟨36224,0,0,false,0,[],0⟩,
+  ⟨36288,0,0,false,0,[],0⟩,
+  ⟨36352,0,0,false,0,[],0⟩,
+  ⟨36416,6,0,false,0,[],0⟩,
+  ⟨36480,0,0,false,0,[],0⟩,
+  ⟨36544,0,0,false,0,[],0⟩,
+  ⟨36608,0,0,false,0,[],0⟩,
+  ⟨36672,0,0,false,6,[],0⟩,
+  ⟨36736,6,0,false,6,[(1,6)],0⟩,
+  ⟨36800,14,0,false,0,[],0⟩,
+  ⟨36864,14,0,false,0,[],0⟩,
+  ⟨36928,30,0,false,0,[],0⟩,
+  ⟨36992,30,0,false,0,[],0⟩,
+  ⟨37056,6,0,false,6,[(1,6)],0⟩,
+  ⟨37120,6,0,false,126,[(1,126)],0⟩,
+  ⟨37184,0,0,false,0,[],0⟩,
+  ⟨37248,0,0,false,0,[],0⟩,
+  ⟨37312,0,0,false,6,[],0⟩,
+  ⟨37376,14,0,false,0,[],0⟩,
+  ⟨37440,0,0,false,0,[],0⟩,
+  ⟨37504,0,0,false,0,[],0⟩,
+  ⟨37568,0,0,false,0,[],0⟩,
+  ⟨37632,6,0,false,14,[(1,14)],0⟩,
+  ⟨37696,14,0,false,0,[],0⟩,
+  ⟨37760,14,0,false,6,[(3,6)],0⟩,
+  ⟨37824,0,0,false,6,[],0⟩,
+  ⟨37888,6,0,false,0,[],0⟩,
+  ⟨37952,0,0,false,0,[],0⟩,
+  ⟨38016,0,0,false,6,[],0⟩,
+  ⟨38080,0,0,false,6,[],0⟩,
+  ⟨38144,0,0,false,0,[],0⟩,
+  ⟨38208,6,0,false,0,[],0⟩,
+  ⟨38272,0,0,false,62,[],0⟩,
+  ⟨38336,0,0,false,30,[],0⟩,
+  ⟨38400,0,0,false,0,[],0⟩,
+  ⟨38464,0,0,false,0,[],0⟩,
+  ⟨38528,0,0,false,0,[],0⟩,
+  ⟨38592,0,0,false,0,[],0⟩,
+  ⟨38656,0,0,false,0,[],0⟩,
+  ⟨38720,6,0,false,6,[(1,6)],0⟩,
+  ⟨38784,6,0,false,0,[],0⟩,
+  ⟨38848,14,0,false,134217726,[(1,14),(2,134217726)],0⟩,
+  ⟨38912,0,0,false,0,[],0⟩,
+  ⟨38976,6,0,false,14,[(1,14),(2,14)],0⟩,
+  ⟨39040,6,0,false,14,[(1,14),(2,14)],0⟩,
+  ⟨39104,0,0,false,0,[],0⟩,
+  ⟨39168,0,0,false,0,[],0⟩,
+  ⟨39232,6,0,false,0,[],0⟩,
+  ⟨39296,0,0,false,30,[],0⟩,
+  ⟨39360,6,0,false,6,[(1,6)],0⟩,
+  ⟨39424,0,0,false,0,[],0⟩,
+  ⟨39488,0,0,false,0,[],0⟩,
+  ⟨39552,0,0,false,0,[],0⟩,
+  ⟨39616,0,0,false,0,[],0⟩,
+  ⟨39680,0,0,false,0,[],0⟩,
+  ⟨39744,0,0,false,0,[],0⟩,
+  ⟨39808,4194302,0,false,2417851657243657127329790,[(1,2417851657243657127329790),(2,6),(4,62),(5,6),(7,6),(10,62),(11,6),(13,126),(14,14),(15,8190),(16,62),(17,6),(18,30),(21,30)],0⟩,
+  ⟨39872,0,0,false,0,[],0⟩,
+  ⟨39936,0,0,false,0,[],0⟩
 ]
 
-/-- Apply patch-op key additions/deletions to compute the living key set post-UU 1/2026. -/
-def applyPatchKeys (keys : List PasalKey) (ops : List (Nat × Nat × PatchKind)) : List PasalKey :=
-  ops.foldl (fun acc (n, s, kind) =>
-    let k : PasalKey := { num := n, suffix := s }
-    match kind with
-    | PatchKind.amend => acc
-    | PatchKind.insert => if memKey k acc then acc else acc ++ [k]
-    | PatchKind.delete => acc.filter (fun x => !PasalKey.beq x k)
-  ) keys
-
-/-- Post-UU 1/2026 provision lookup: applies `lookupPatchUU1_2026` directly over `lookup2023`. -/
-def lookupPost2026 (k : PasalKey) : Option ProvisionSig :=
-  match lookupPatchUU1_2026 k.num k.suffix with
-  | some (PatchOp.amend p) => some p
-  | some (PatchOp.insert p) => some p
-  | some (PatchOp.delete _) => none
-  | none => lookup2023 k
-
-def isEdgeValid (lookup : PasalKey → Option ProvisionSig) (e : RefEdge) : Bool :=
-  match lookup e.tgt with
-  | none => false
-  | some target =>
-      if e.tgtAyat > 0 then
-        if !memNat e.tgtAyat target.ayats then false
-        else if memNat e.tgtAyat target.deletedAyats then false
-        else if e.tgtHuruf > 0 then memNat e.tgtHuruf (lookupAyatHurufs e.tgtAyat target.ayatHurufs)
-        else true
-      else if e.tgtHuruf > 0 then
-        memNat e.tgtHuruf target.fullHurufs
-      else
-        true
-
-def findDanglingEdges (lookup : PasalKey → Option ProvisionSig) (edges : List RefEdge) : List RefEdge :=
-  edges.filter (fun e => !isEdgeValid lookup e)
-
-def collectLampiranFaults (statuteLampiranCount : Nat) (lookup : PasalKey → Option ProvisionSig) (keys : List PasalKey) : List (Nat × Nat) :=
-  if statuteLampiranCount > 0 then []
-  else keys.foldr (fun k acc =>
-    match lookup k with
-    | none => acc
-    | some p => (p.lampiranSelfRefs.map (fun r => (p.key.num, r))) ++ acc
-  ) []
-
-def findMkAffectedEdges (edges : List RefEdge) (invalidatedKeys : List PasalKey) : List RefEdge :=
-  edges.filter (fun e => !PasalKey.beq e.src e.tgt && memKey e.tgt invalidatedKeys)
-
--- =============================================================================
--- All Extracted Internal Cross-Reference Edges (2023 & Post-UU 1/2026)
--- =============================================================================
-
-def edges2023 : List RefEdge := [
-  { src := { num := 2, suffix := 0 }, tgt := { num := 1, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 2, suffix := 0 }, tgt := { num := 2, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 3, suffix := 0 }, tgt := { num := 3, suffix := 0 }, tgtAyat := 2, tgtHuruf := 0 },
-  { src := { num := 3, suffix := 0 }, tgt := { num := 3, suffix := 0 }, tgtAyat := 4, tgtHuruf := 0 },
-  { src := { num := 3, suffix := 0 }, tgt := { num := 3, suffix := 0 }, tgtAyat := 3, tgtHuruf := 0 },
-  { src := { num := 8, suffix := 0 }, tgt := { num := 8, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 8, suffix := 0 }, tgt := { num := 8, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 8, suffix := 0 }, tgt := { num := 8, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 8, suffix := 0 }, tgt := { num := 8, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 9, suffix := 0 }, tgt := { num := 4, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 9, suffix := 0 }, tgt := { num := 8, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 16, suffix := 0 }, tgt := { num := 15, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 17, suffix := 0 }, tgt := { num := 17, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 18, suffix := 0 }, tgt := { num := 17, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 18, suffix := 0 }, tgt := { num := 18, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 21, suffix := 0 }, tgt := { num := 21, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 22, suffix := 0 }, tgt := { num := 20, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 22, suffix := 0 }, tgt := { num := 21, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 23, suffix := 0 }, tgt := { num := 23, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 23, suffix := 0 }, tgt := { num := 23, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 25, suffix := 0 }, tgt := { num := 25, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 25, suffix := 0 }, tgt := { num := 25, suffix := 0 }, tgtAyat := 2, tgtHuruf := 0 },
-  { src := { num := 25, suffix := 0 }, tgt := { num := 25, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 26, suffix := 0 }, tgt := { num := 26, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 26, suffix := 0 }, tgt := { num := 26, suffix := 0 }, tgtAyat := 2, tgtHuruf := 0 },
-  { src := { num := 28, suffix := 0 }, tgt := { num := 28, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 29, suffix := 0 }, tgt := { num := 29, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 35, suffix := 0 }, tgt := { num := 12, suffix := 0 }, tgtAyat := 2, tgtHuruf := 0 },
-  { src := { num := 45, suffix := 0 }, tgt := { num := 45, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 47, suffix := 0 }, tgt := { num := 46, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 48, suffix := 0 }, tgt := { num := 46, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 48, suffix := 0 }, tgt := { num := 47, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 49, suffix := 0 }, tgt := { num := 48, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 53, suffix := 0 }, tgt := { num := 53, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 59, suffix := 0 }, tgt := { num := 58, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 60, suffix := 0 }, tgt := { num := 60, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 61, suffix := 0 }, tgt := { num := 61, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 62, suffix := 0 }, tgt := { num := 62, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 65, suffix := 0 }, tgt := { num := 64, suffix := 0 }, tgtAyat := 0, tgtHuruf := 1 },
-  { src := { num := 65, suffix := 0 }, tgt := { num := 65, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 66, suffix := 0 }, tgt := { num := 64, suffix := 0 }, tgtAyat := 0, tgtHuruf := 2 },
-  { src := { num := 66, suffix := 0 }, tgt := { num := 66, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 66, suffix := 0 }, tgt := { num := 66, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 67, suffix := 0 }, tgt := { num := 64, suffix := 0 }, tgtAyat := 0, tgtHuruf := 3 },
-  { src := { num := 69, suffix := 0 }, tgt := { num := 69, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 70, suffix := 0 }, tgt := { num := 51, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 70, suffix := 0 }, tgt := { num := 54, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 70, suffix := 0 }, tgt := { num := 70, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 71, suffix := 0 }, tgt := { num := 51, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 71, suffix := 0 }, tgt := { num := 54, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 71, suffix := 0 }, tgt := { num := 71, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 71, suffix := 0 }, tgt := { num := 71, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 71, suffix := 0 }, tgt := { num := 71, suffix := 0 }, tgtAyat := 2, tgtHuruf := 3 },
-  { src := { num := 72, suffix := 0 }, tgt := { num := 72, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 72, suffix := 0 }, tgt := { num := 72, suffix := 0 }, tgtAyat := 3, tgtHuruf := 0 },
-  { src := { num := 72, suffix := 0 }, tgt := { num := 72, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 73, suffix := 0 }, tgt := { num := 72, suffix := 0 }, tgtAyat := 3, tgtHuruf := 0 },
-  { src := { num := 73, suffix := 0 }, tgt := { num := 73, suffix := 0 }, tgtAyat := 1, tgtHuruf := 2 },
-  { src := { num := 73, suffix := 0 }, tgt := { num := 73, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 73, suffix := 0 }, tgt := { num := 73, suffix := 0 }, tgtAyat := 3, tgtHuruf := 0 },
-  { src := { num := 73, suffix := 0 }, tgt := { num := 73, suffix := 0 }, tgtAyat := 4, tgtHuruf := 0 },
-  { src := { num := 74, suffix := 0 }, tgt := { num := 74, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 74, suffix := 0 }, tgt := { num := 74, suffix := 0 }, tgtAyat := 2, tgtHuruf := 0 },
-  { src := { num := 75, suffix := 0 }, tgt := { num := 51, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 75, suffix := 0 }, tgt := { num := 54, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 75, suffix := 0 }, tgt := { num := 70, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 76, suffix := 0 }, tgt := { num := 75, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 76, suffix := 0 }, tgt := { num := 76, suffix := 0 }, tgtAyat := 2, tgtHuruf := 0 },
-  { src := { num := 76, suffix := 0 }, tgt := { num := 76, suffix := 0 }, tgtAyat := 2, tgtHuruf := 0 },
-  { src := { num := 80, suffix := 0 }, tgt := { num := 80, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 81, suffix := 0 }, tgt := { num := 81, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 81, suffix := 0 }, tgt := { num := 81, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 82, suffix := 0 }, tgt := { num := 81, suffix := 0 }, tgtAyat := 3, tgtHuruf := 0 },
-  { src := { num := 82, suffix := 0 }, tgt := { num := 76, suffix := 0 }, tgtAyat := 2, tgtHuruf := 0 },
-  { src := { num := 82, suffix := 0 }, tgt := { num := 82, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 82, suffix := 0 }, tgt := { num := 82, suffix := 0 }, tgtAyat := 3, tgtHuruf := 0 },
-  { src := { num := 83, suffix := 0 }, tgt := { num := 81, suffix := 0 }, tgtAyat := 3, tgtHuruf := 0 },
-  { src := { num := 83, suffix := 0 }, tgt := { num := 82, suffix := 0 }, tgtAyat := 3, tgtHuruf := 0 },
-  { src := { num := 83, suffix := 0 }, tgt := { num := 83, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 85, suffix := 0 }, tgt := { num := 85, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 85, suffix := 0 }, tgt := { num := 85, suffix := 0 }, tgtAyat := 5, tgtHuruf := 0 },
-  { src := { num := 85, suffix := 0 }, tgt := { num := 85, suffix := 0 }, tgtAyat := 6, tgtHuruf := 0 },
-  { src := { num := 86, suffix := 0 }, tgt := { num := 66, suffix := 0 }, tgtAyat := 1, tgtHuruf := 1 },
-  { src := { num := 87, suffix := 0 }, tgt := { num := 86, suffix := 0 }, tgtAyat := 0, tgtHuruf := 1 },
-  { src := { num := 88, suffix := 0 }, tgt := { num := 86, suffix := 0 }, tgtAyat := 0, tgtHuruf := 4 },
-  { src := { num := 89, suffix := 0 }, tgt := { num := 86, suffix := 0 }, tgtAyat := 0, tgtHuruf := 7 },
-  { src := { num := 90, suffix := 0 }, tgt := { num := 90, suffix := 0 }, tgtAyat := 1, tgtHuruf := 2 },
-  { src := { num := 91, suffix := 0 }, tgt := { num := 66, suffix := 0 }, tgtAyat := 1, tgtHuruf := 2 },
-  { src := { num := 92, suffix := 0 }, tgt := { num := 91, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 92, suffix := 0 }, tgt := { num := 92, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 92, suffix := 0 }, tgt := { num := 92, suffix := 0 }, tgtAyat := 2, tgtHuruf := 0 },
-  { src := { num := 93, suffix := 0 }, tgt := { num := 93, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 94, suffix := 0 }, tgt := { num := 66, suffix := 0 }, tgtAyat := 1, tgtHuruf := 4 },
-  { src := { num := 94, suffix := 0 }, tgt := { num := 81, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 94, suffix := 0 }, tgt := { num := 83, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 94, suffix := 0 }, tgt := { num := 94, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 95, suffix := 0 }, tgt := { num := 95, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 96, suffix := 0 }, tgt := { num := 2, suffix := 0 }, tgtAyat := 2, tgtHuruf := 0 },
-  { src := { num := 96, suffix := 0 }, tgt := { num := 96, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 96, suffix := 0 }, tgt := { num := 96, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 96, suffix := 0 }, tgt := { num := 96, suffix := 0 }, tgtAyat := 3, tgtHuruf := 0 },
-  { src := { num := 97, suffix := 0 }, tgt := { num := 2, suffix := 0 }, tgtAyat := 2, tgtHuruf := 0 },
-  { src := { num := 99, suffix := 0 }, tgt := { num := 99, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 100, suffix := 0 }, tgt := { num := 100, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 100, suffix := 0 }, tgt := { num := 100, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 100, suffix := 0 }, tgt := { num := 100, suffix := 0 }, tgtAyat := 4, tgtHuruf := 0 },
-  { src := { num := 100, suffix := 0 }, tgt := { num := 100, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 103, suffix := 0 }, tgt := { num := 38, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 103, suffix := 0 }, tgt := { num := 39, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 103, suffix := 0 }, tgt := { num := 103, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 104, suffix := 0 }, tgt := { num := 51, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 104, suffix := 0 }, tgt := { num := 54, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 105, suffix := 0 }, tgt := { num := 105, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 106, suffix := 0 }, tgt := { num := 106, suffix := 0 }, tgtAyat := 1, tgtHuruf := 3 },
-  { src := { num := 110, suffix := 0 }, tgt := { num := 110, suffix := 0 }, tgtAyat := 2, tgtHuruf := 0 },
-  { src := { num := 113, suffix := 0 }, tgt := { num := 113, suffix := 0 }, tgtAyat := 1, tgtHuruf := 4 },
-  { src := { num := 115, suffix := 0 }, tgt := { num := 114, suffix := 0 }, tgtAyat := 0, tgtHuruf := 1 },
-  { src := { num := 116, suffix := 0 }, tgt := { num := 114, suffix := 0 }, tgtAyat := 0, tgtHuruf := 2 },
-  { src := { num := 117, suffix := 0 }, tgt := { num := 112, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 117, suffix := 0 }, tgt := { num := 116, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 119, suffix := 0 }, tgt := { num := 118, suffix := 0 }, tgtAyat := 0, tgtHuruf := 1 },
-  { src := { num := 120, suffix := 0 }, tgt := { num := 118, suffix := 0 }, tgtAyat := 0, tgtHuruf := 2 },
-  { src := { num := 120, suffix := 0 }, tgt := { num := 120, suffix := 0 }, tgtAyat := 1, tgtHuruf := 8 },
-  { src := { num := 120, suffix := 0 }, tgt := { num := 120, suffix := 0 }, tgtAyat := 1, tgtHuruf := 1 },
-  { src := { num := 122, suffix := 0 }, tgt := { num := 122, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 122, suffix := 0 }, tgt := { num := 122, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 122, suffix := 0 }, tgt := { num := 122, suffix := 0 }, tgtAyat := 3, tgtHuruf := 0 },
-  { src := { num := 126, suffix := 0 }, tgt := { num := 126, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 127, suffix := 0 }, tgt := { num := 127, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 128, suffix := 0 }, tgt := { num := 128, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 128, suffix := 0 }, tgt := { num := 128, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 130, suffix := 0 }, tgt := { num := 127, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 130, suffix := 0 }, tgt := { num := 129, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 130, suffix := 0 }, tgt := { num := 130, suffix := 0 }, tgtAyat := 1, tgtHuruf := 3 },
-  { src := { num := 131, suffix := 0 }, tgt := { num := 125, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 131, suffix := 0 }, tgt := { num := 130, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 131, suffix := 0 }, tgt := { num := 131, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 132, suffix := 0 }, tgt := { num := 121, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 133, suffix := 0 }, tgt := { num := 132, suffix := 0 }, tgtAyat := 1, tgtHuruf := 4 },
-  { src := { num := 133, suffix := 0 }, tgt := { num := 132, suffix := 0 }, tgtAyat := 1, tgtHuruf := 4 },
-  { src := { num := 133, suffix := 0 }, tgt := { num := 133, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 135, suffix := 0 }, tgt := { num := 134, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 136, suffix := 0 }, tgt := { num := 136, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 137, suffix := 0 }, tgt := { num := 450, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 137, suffix := 0 }, tgt := { num := 451, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 137, suffix := 0 }, tgt := { num := 452, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 138, suffix := 0 }, tgt := { num := 138, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 142, suffix := 0 }, tgt := { num := 136, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 142, suffix := 0 }, tgt := { num := 101, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 142, suffix := 0 }, tgt := { num := 136, suffix := 0 }, tgtAyat := 1, tgtHuruf := 5 },
-  { src := { num := 188, suffix := 0 }, tgt := { num := 188, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 188, suffix := 0 }, tgt := { num := 188, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 188, suffix := 0 }, tgt := { num := 188, suffix := 0 }, tgtAyat := 3, tgtHuruf := 0 },
-  { src := { num := 188, suffix := 0 }, tgt := { num := 188, suffix := 0 }, tgtAyat := 3, tgtHuruf := 0 },
-  { src := { num := 190, suffix := 0 }, tgt := { num := 190, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 193, suffix := 0 }, tgt := { num := 193, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 194, suffix := 0 }, tgt := { num := 194, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 195, suffix := 0 }, tgt := { num := 195, suffix := 0 }, tgtAyat := 1, tgtHuruf := 2 },
-  { src := { num := 196, suffix := 0 }, tgt := { num := 191, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 196, suffix := 0 }, tgt := { num := 194, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 199, suffix := 0 }, tgt := { num := 199, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 203, suffix := 0 }, tgt := { num := 203, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 206, suffix := 0 }, tgt := { num := 205, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 207, suffix := 0 }, tgt := { num := 205, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 208, suffix := 0 }, tgt := { num := 205, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 209, suffix := 0 }, tgt := { num := 197, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 209, suffix := 0 }, tgt := { num := 202, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 209, suffix := 0 }, tgt := { num := 205, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 209, suffix := 0 }, tgt := { num := 206, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 209, suffix := 0 }, tgt := { num := 208, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 209, suffix := 0 }, tgt := { num := 197, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 209, suffix := 0 }, tgt := { num := 202, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 209, suffix := 0 }, tgt := { num := 205, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 209, suffix := 0 }, tgt := { num := 206, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 209, suffix := 0 }, tgt := { num := 208, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 212, suffix := 0 }, tgt := { num := 212, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 212, suffix := 0 }, tgt := { num := 212, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 215, suffix := 0 }, tgt := { num := 210, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 215, suffix := 0 }, tgt := { num := 214, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 216, suffix := 0 }, tgt := { num := 210, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 216, suffix := 0 }, tgt := { num := 212, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 218, suffix := 0 }, tgt := { num := 218, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 220, suffix := 0 }, tgt := { num := 218, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 220, suffix := 0 }, tgt := { num := 219, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 220, suffix := 0 }, tgt := { num := 220, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 223, suffix := 0 }, tgt := { num := 221, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 223, suffix := 0 }, tgt := { num := 222, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 228, suffix := 0 }, tgt := { num := 86, suffix := 0 }, tgtAyat := 0, tgtHuruf := 6 },
-  { src := { num := 228, suffix := 0 }, tgt := { num := 228, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 229, suffix := 0 }, tgt := { num := 226, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 229, suffix := 0 }, tgt := { num := 228, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 229, suffix := 0 }, tgt := { num := 229, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 230, suffix := 0 }, tgt := { num := 226, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 230, suffix := 0 }, tgt := { num := 228, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 240, suffix := 0 }, tgt := { num := 240, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 240, suffix := 0 }, tgt := { num := 240, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 240, suffix := 0 }, tgt := { num := 240, suffix := 0 }, tgtAyat := 3, tgtHuruf := 0 },
-  { src := { num := 241, suffix := 0 }, tgt := { num := 241, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 241, suffix := 0 }, tgt := { num := 241, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 241, suffix := 0 }, tgt := { num := 241, suffix := 0 }, tgtAyat := 3, tgtHuruf := 0 },
-  { src := { num := 243, suffix := 0 }, tgt := { num := 86, suffix := 0 }, tgtAyat := 0, tgtHuruf := 6 },
-  { src := { num := 243, suffix := 0 }, tgt := { num := 243, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 248, suffix := 0 }, tgt := { num := 20, suffix := 0 }, tgtAyat := 0, tgtHuruf := 4 },
-  { src := { num := 248, suffix := 0 }, tgt := { num := 248, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 248, suffix := 0 }, tgt := { num := 248, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 250, suffix := 0 }, tgt := { num := 86, suffix := 0 }, tgtAyat := 0, tgtHuruf := 6 },
-  { src := { num := 250, suffix := 0 }, tgt := { num := 250, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 251, suffix := 0 }, tgt := { num := 86, suffix := 0 }, tgtAyat := 0, tgtHuruf := 6 },
-  { src := { num := 251, suffix := 0 }, tgt := { num := 251, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 252, suffix := 0 }, tgt := { num := 252, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 253, suffix := 0 }, tgt := { num := 191, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 253, suffix := 0 }, tgt := { num := 194, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 253, suffix := 0 }, tgt := { num := 205, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 253, suffix := 0 }, tgt := { num := 208, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 253, suffix := 0 }, tgt := { num := 212, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 253, suffix := 0 }, tgt := { num := 308, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 253, suffix := 0 }, tgt := { num := 310, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 254, suffix := 0 }, tgt := { num := 191, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 254, suffix := 0 }, tgt := { num := 198, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 254, suffix := 0 }, tgt := { num := 200, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 254, suffix := 0 }, tgt := { num := 202, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 254, suffix := 0 }, tgt := { num := 205, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 254, suffix := 0 }, tgt := { num := 206, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 254, suffix := 0 }, tgt := { num := 208, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 254, suffix := 0 }, tgt := { num := 211, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 254, suffix := 0 }, tgt := { num := 217, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 254, suffix := 0 }, tgt := { num := 254, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 254, suffix := 0 }, tgt := { num := 254, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 255, suffix := 0 }, tgt := { num := 253, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 255, suffix := 0 }, tgt := { num := 254, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 257, suffix := 0 }, tgt := { num := 257, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 257, suffix := 0 }, tgt := { num := 257, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 257, suffix := 0 }, tgt := { num := 257, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 258, suffix := 0 }, tgt := { num := 31, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 258, suffix := 0 }, tgt := { num := 32, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 258, suffix := 0 }, tgt := { num := 258, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 258, suffix := 0 }, tgt := { num := 258, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 260, suffix := 0 }, tgt := { num := 260, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 260, suffix := 0 }, tgt := { num := 260, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 260, suffix := 0 }, tgt := { num := 260, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 261, suffix := 0 }, tgt := { num := 261, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 262, suffix := 0 }, tgt := { num := 66, suffix := 0 }, tgtAyat := 1, tgtHuruf := 4 },
-  { src := { num := 262, suffix := 0 }, tgt := { num := 262, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 262, suffix := 0 }, tgt := { num := 262, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 262, suffix := 0 }, tgt := { num := 262, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 262, suffix := 0 }, tgt := { num := 262, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 274, suffix := 0 }, tgt := { num := 274, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 278, suffix := 0 }, tgt := { num := 278, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 278, suffix := 0 }, tgt := { num := 278, suffix := 0 }, tgtAyat := 2, tgtHuruf := 0 },
-  { src := { num := 278, suffix := 0 }, tgt := { num := 278, suffix := 0 }, tgtAyat := 2, tgtHuruf := 0 },
-  { src := { num := 280, suffix := 0 }, tgt := { num := 280, suffix := 0 }, tgtAyat := 1, tgtHuruf := 2 },
-  { src := { num := 280, suffix := 0 }, tgt := { num := 280, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 282, suffix := 0 }, tgt := { num := 282, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 282, suffix := 0 }, tgt := { num := 282, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 289, suffix := 0 }, tgt := { num := 289, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 289, suffix := 0 }, tgt := { num := 289, suffix := 0 }, tgtAyat := 2, tgtHuruf := 0 },
-  { src := { num := 291, suffix := 0 }, tgt := { num := 291, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 292, suffix := 0 }, tgt := { num := 292, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 293, suffix := 0 }, tgt := { num := 293, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 293, suffix := 0 }, tgt := { num := 293, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 293, suffix := 0 }, tgt := { num := 293, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 295, suffix := 0 }, tgt := { num := 295, suffix := 0 }, tgtAyat := 1, tgtHuruf := 1 },
-  { src := { num := 295, suffix := 0 }, tgt := { num := 295, suffix := 0 }, tgtAyat := 1, tgtHuruf := 1 },
-  { src := { num := 301, suffix := 0 }, tgt := { num := 300, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 301, suffix := 0 }, tgt := { num := 86, suffix := 0 }, tgtAyat := 0, tgtHuruf := 6 },
-  { src := { num := 301, suffix := 0 }, tgt := { num := 301, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 307, suffix := 0 }, tgt := { num := 307, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 308, suffix := 0 }, tgt := { num := 308, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 308, suffix := 0 }, tgt := { num := 308, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 309, suffix := 0 }, tgt := { num := 308, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 323, suffix := 0 }, tgt := { num := 323, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 323, suffix := 0 }, tgt := { num := 323, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 324, suffix := 0 }, tgt := { num := 324, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 324, suffix := 0 }, tgt := { num := 324, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 337, suffix := 0 }, tgt := { num := 337, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 337, suffix := 0 }, tgt := { num := 337, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 340, suffix := 0 }, tgt := { num := 340, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 342, suffix := 0 }, tgt := { num := 342, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 342, suffix := 0 }, tgt := { num := 342, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 343, suffix := 0 }, tgt := { num := 343, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 343, suffix := 0 }, tgt := { num := 343, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 346, suffix := 0 }, tgt := { num := 346, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 349, suffix := 0 }, tgt := { num := 347, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 349, suffix := 0 }, tgt := { num := 348, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 350, suffix := 0 }, tgt := { num := 347, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 358, suffix := 0 }, tgt := { num := 358, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 359, suffix := 0 }, tgt := { num := 359, suffix := 0 }, tgtAyat := 1, tgtHuruf := 2 },
-  { src := { num := 364, suffix := 0 }, tgt := { num := 364, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 364, suffix := 0 }, tgt := { num := 364, suffix := 0 }, tgtAyat := 2, tgtHuruf := 0 },
-  { src := { num := 367, suffix := 0 }, tgt := { num := 289, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 367, suffix := 0 }, tgt := { num := 364, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 367, suffix := 0 }, tgt := { num := 366, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 368, suffix := 0 }, tgt := { num := 20, suffix := 0 }, tgtAyat := 0, tgtHuruf := 2 },
-  { src := { num := 368, suffix := 0 }, tgt := { num := 21, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 369, suffix := 0 }, tgt := { num := 20, suffix := 0 }, tgtAyat := 0, tgtHuruf := 2 },
-  { src := { num := 369, suffix := 0 }, tgt := { num := 21, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 372, suffix := 0 }, tgt := { num := 372, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 373, suffix := 0 }, tgt := { num := 86, suffix := 0 }, tgtAyat := 0, tgtHuruf := 1 },
-  { src := { num := 373, suffix := 0 }, tgt := { num := 373, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 373, suffix := 0 }, tgt := { num := 373, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 375, suffix := 0 }, tgt := { num := 374, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 375, suffix := 0 }, tgt := { num := 374, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 375, suffix := 0 }, tgt := { num := 374, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 378, suffix := 0 }, tgt := { num := 375, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 378, suffix := 0 }, tgt := { num := 377, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 381, suffix := 0 }, tgt := { num := 374, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 381, suffix := 0 }, tgt := { num := 377, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 381, suffix := 0 }, tgt := { num := 86, suffix := 0 }, tgtAyat := 0, tgtHuruf := 1 },
-  { src := { num := 381, suffix := 0 }, tgt := { num := 381, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 384, suffix := 0 }, tgt := { num := 66, suffix := 0 }, tgtAyat := 1, tgtHuruf := 3 },
-  { src := { num := 384, suffix := 0 }, tgt := { num := 384, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 385, suffix := 0 }, tgt := { num := 66, suffix := 0 }, tgtAyat := 1, tgtHuruf := 3 },
-  { src := { num := 385, suffix := 0 }, tgt := { num := 385, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 386, suffix := 0 }, tgt := { num := 66, suffix := 0 }, tgtAyat := 1, tgtHuruf := 3 },
-  { src := { num := 386, suffix := 0 }, tgt := { num := 386, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 387, suffix := 0 }, tgt := { num := 66, suffix := 0 }, tgtAyat := 1, tgtHuruf := 3 },
-  { src := { num := 387, suffix := 0 }, tgt := { num := 387, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 388, suffix := 0 }, tgt := { num := 384, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 388, suffix := 0 }, tgt := { num := 385, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 388, suffix := 0 }, tgt := { num := 66, suffix := 0 }, tgtAyat := 1, tgtHuruf := 4 },
-  { src := { num := 388, suffix := 0 }, tgt := { num := 388, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 388, suffix := 0 }, tgt := { num := 388, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 389, suffix := 0 }, tgt := { num := 382, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 389, suffix := 0 }, tgt := { num := 384, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 389, suffix := 0 }, tgt := { num := 385, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 389, suffix := 0 }, tgt := { num := 388, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 390, suffix := 0 }, tgt := { num := 382, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 390, suffix := 0 }, tgt := { num := 390, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 392, suffix := 0 }, tgt := { num := 392, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 392, suffix := 0 }, tgt := { num := 392, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 393, suffix := 0 }, tgt := { num := 392, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 393, suffix := 0 }, tgt := { num := 393, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 395, suffix := 0 }, tgt := { num := 395, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 395, suffix := 0 }, tgt := { num := 395, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 398, suffix := 0 }, tgt := { num := 398, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 402, suffix := 0 }, tgt := { num := 402, suffix := 0 }, tgtAyat := 1, tgtHuruf := 1 },
-  { src := { num := 405, suffix := 0 }, tgt := { num := 403, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 405, suffix := 0 }, tgt := { num := 86, suffix := 0 }, tgtAyat := 0, tgtHuruf := 4 },
-  { src := { num := 407, suffix := 0 }, tgt := { num := 407, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 410, suffix := 0 }, tgt := { num := 408, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 410, suffix := 0 }, tgt := { num := 409, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 410, suffix := 0 }, tgt := { num := 410, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 411, suffix := 0 }, tgt := { num := 25, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 411, suffix := 0 }, tgt := { num := 26, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 411, suffix := 0 }, tgt := { num := 30, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 411, suffix := 0 }, tgt := { num := 411, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 411, suffix := 0 }, tgt := { num := 411, suffix := 0 }, tgtAyat := 2, tgtHuruf := 0 },
-  { src := { num := 412, suffix := 0 }, tgt := { num := 25, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 412, suffix := 0 }, tgt := { num := 26, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 412, suffix := 0 }, tgt := { num := 30, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 412, suffix := 0 }, tgt := { num := 412, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 412, suffix := 0 }, tgt := { num := 412, suffix := 0 }, tgtAyat := 2, tgtHuruf := 0 },
-  { src := { num := 416, suffix := 0 }, tgt := { num := 414, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 416, suffix := 0 }, tgt := { num := 415, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 416, suffix := 0 }, tgt := { num := 414, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 416, suffix := 0 }, tgt := { num := 415, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 419, suffix := 0 }, tgt := { num := 419, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 421, suffix := 0 }, tgt := { num := 419, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 421, suffix := 0 }, tgt := { num := 420, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 422, suffix := 0 }, tgt := { num := 422, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 423, suffix := 0 }, tgt := { num := 414, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 423, suffix := 0 }, tgt := { num := 422, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 424, suffix := 0 }, tgt := { num := 86, suffix := 0 }, tgtAyat := 0, tgtHuruf := 6 },
-  { src := { num := 424, suffix := 0 }, tgt := { num := 424, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 424, suffix := 0 }, tgt := { num := 424, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 425, suffix := 0 }, tgt := { num := 425, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 426, suffix := 0 }, tgt := { num := 86, suffix := 0 }, tgtAyat := 0, tgtHuruf := 6 },
-  { src := { num := 426, suffix := 0 }, tgt := { num := 426, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 428, suffix := 0 }, tgt := { num := 428, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 428, suffix := 0 }, tgt := { num := 428, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 429, suffix := 0 }, tgt := { num := 429, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 429, suffix := 0 }, tgt := { num := 429, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 429, suffix := 0 }, tgt := { num := 429, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 430, suffix := 0 }, tgt := { num := 429, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 431, suffix := 0 }, tgt := { num := 428, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 431, suffix := 0 }, tgt := { num := 429, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 431, suffix := 0 }, tgt := { num := 86, suffix := 0 }, tgtAyat := 0, tgtHuruf := 4 },
-  { src := { num := 433, suffix := 0 }, tgt := { num := 433, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 433, suffix := 0 }, tgt := { num := 433, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 434, suffix := 0 }, tgt := { num := 433, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 434, suffix := 0 }, tgt := { num := 434, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 434, suffix := 0 }, tgt := { num := 434, suffix := 0 }, tgtAyat := 2, tgtHuruf := 0 },
-  { src := { num := 435, suffix := 0 }, tgt := { num := 434, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 437, suffix := 0 }, tgt := { num := 86, suffix := 0 }, tgtAyat := 0, tgtHuruf := 1 },
-  { src := { num := 437, suffix := 0 }, tgt := { num := 437, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 439, suffix := 0 }, tgt := { num := 86, suffix := 0 }, tgtAyat := 0, tgtHuruf := 6 },
-  { src := { num := 439, suffix := 0 }, tgt := { num := 439, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 439, suffix := 0 }, tgt := { num := 439, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 440, suffix := 0 }, tgt := { num := 433, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 440, suffix := 0 }, tgt := { num := 434, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 440, suffix := 0 }, tgt := { num := 436, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 440, suffix := 0 }, tgt := { num := 438, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 441, suffix := 0 }, tgt := { num := 433, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 441, suffix := 0 }, tgt := { num := 439, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 441, suffix := 0 }, tgt := { num := 433, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 441, suffix := 0 }, tgt := { num := 434, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 441, suffix := 0 }, tgt := { num := 436, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 442, suffix := 0 }, tgt := { num := 434, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 442, suffix := 0 }, tgt := { num := 436, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 442, suffix := 0 }, tgt := { num := 439, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 442, suffix := 0 }, tgt := { num := 86, suffix := 0 }, tgtAyat := 0, tgtHuruf := 1 },
-  { src := { num := 443, suffix := 0 }, tgt := { num := 443, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 444, suffix := 0 }, tgt := { num := 444, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 445, suffix := 0 }, tgt := { num := 443, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 445, suffix := 0 }, tgt := { num := 444, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 445, suffix := 0 }, tgt := { num := 86, suffix := 0 }, tgtAyat := 0, tgtHuruf := 1 },
-  { src := { num := 446, suffix := 0 }, tgt := { num := 446, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 446, suffix := 0 }, tgt := { num := 446, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 446, suffix := 0 }, tgt := { num := 446, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 447, suffix := 0 }, tgt := { num := 447, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 447, suffix := 0 }, tgt := { num := 447, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 448, suffix := 0 }, tgt := { num := 448, suffix := 0 }, tgtAyat := 1, tgtHuruf := 2 },
-  { src := { num := 449, suffix := 0 }, tgt := { num := 449, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 452, suffix := 0 }, tgt := { num := 452, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 453, suffix := 0 }, tgt := { num := 453, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 454, suffix := 0 }, tgt := { num := 454, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 454, suffix := 0 }, tgt := { num := 454, suffix := 0 }, tgtAyat := 2, tgtHuruf := 0 },
-  { src := { num := 455, suffix := 0 }, tgt := { num := 455, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 456, suffix := 0 }, tgt := { num := 446, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 456, suffix := 0 }, tgt := { num := 450, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 456, suffix := 0 }, tgt := { num := 455, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 456, suffix := 0 }, tgt := { num := 86, suffix := 0 }, tgtAyat := 0, tgtHuruf := 1 },
-  { src := { num := 458, suffix := 0 }, tgt := { num := 458, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 460, suffix := 0 }, tgt := { num := 458, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 460, suffix := 0 }, tgt := { num := 459, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 460, suffix := 0 }, tgt := { num := 460, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 463, suffix := 0 }, tgt := { num := 463, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 464, suffix := 0 }, tgt := { num := 464, suffix := 0 }, tgtAyat := 1, tgtHuruf := 1 },
-  { src := { num := 464, suffix := 0 }, tgt := { num := 464, suffix := 0 }, tgtAyat := 1, tgtHuruf := 2 },
-  { src := { num := 465, suffix := 0 }, tgt := { num := 464, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 465, suffix := 0 }, tgt := { num := 86, suffix := 0 }, tgtAyat := 0, tgtHuruf := 1 },
-  { src := { num := 465, suffix := 0 }, tgt := { num := 463, suffix := 0 }, tgtAyat := 2, tgtHuruf := 0 },
-  { src := { num := 465, suffix := 0 }, tgt := { num := 465, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 466, suffix := 0 }, tgt := { num := 466, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 466, suffix := 0 }, tgt := { num := 466, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 466, suffix := 0 }, tgt := { num := 466, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 466, suffix := 0 }, tgt := { num := 466, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 467, suffix := 0 }, tgt := { num := 467, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 467, suffix := 0 }, tgt := { num := 467, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 468, suffix := 0 }, tgt := { num := 468, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 469, suffix := 0 }, tgt := { num := 469, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 470, suffix := 0 }, tgt := { num := 466, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 470, suffix := 0 }, tgt := { num := 469, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 471, suffix := 0 }, tgt := { num := 467, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 471, suffix := 0 }, tgt := { num := 470, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 471, suffix := 0 }, tgt := { num := 471, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 471, suffix := 0 }, tgt := { num := 471, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 473, suffix := 0 }, tgt := { num := 473, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 473, suffix := 0 }, tgt := { num := 473, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 473, suffix := 0 }, tgt := { num := 473, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 473, suffix := 0 }, tgt := { num := 473, suffix := 0 }, tgtAyat := 4, tgtHuruf := 0 },
-  { src := { num := 473, suffix := 0 }, tgt := { num := 473, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 473, suffix := 0 }, tgt := { num := 473, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 473, suffix := 0 }, tgt := { num := 473, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 473, suffix := 0 }, tgt := { num := 473, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 473, suffix := 0 }, tgt := { num := 473, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 473, suffix := 0 }, tgt := { num := 473, suffix := 0 }, tgtAyat := 4, tgtHuruf := 0 },
-  { src := { num := 473, suffix := 0 }, tgt := { num := 473, suffix := 0 }, tgtAyat := 4, tgtHuruf := 0 },
-  { src := { num := 473, suffix := 0 }, tgt := { num := 473, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 473, suffix := 0 }, tgt := { num := 473, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 475, suffix := 0 }, tgt := { num := 474, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 475, suffix := 0 }, tgt := { num := 66, suffix := 0 }, tgtAyat := 1, tgtHuruf := 3 },
-  { src := { num := 475, suffix := 0 }, tgt := { num := 86, suffix := 0 }, tgtAyat := 0, tgtHuruf := 6 },
-  { src := { num := 475, suffix := 0 }, tgt := { num := 475, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 477, suffix := 0 }, tgt := { num := 477, suffix := 0 }, tgtAyat := 1, tgtHuruf := 5 },
-  { src := { num := 477, suffix := 0 }, tgt := { num := 477, suffix := 0 }, tgtAyat := 1, tgtHuruf := 6 },
-  { src := { num := 478, suffix := 0 }, tgt := { num := 476, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 478, suffix := 0 }, tgt := { num := 477, suffix := 0 }, tgtAyat := 1, tgtHuruf := 6 },
-  { src := { num := 479, suffix := 0 }, tgt := { num := 479, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 479, suffix := 0 }, tgt := { num := 479, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 479, suffix := 0 }, tgt := { num := 479, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 479, suffix := 0 }, tgt := { num := 479, suffix := 0 }, tgtAyat := 2, tgtHuruf := 1 },
-  { src := { num := 480, suffix := 0 }, tgt := { num := 476, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 480, suffix := 0 }, tgt := { num := 479, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 480, suffix := 0 }, tgt := { num := 86, suffix := 0 }, tgtAyat := 0, tgtHuruf := 1 },
-  { src := { num := 481, suffix := 0 }, tgt := { num := 476, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 481, suffix := 0 }, tgt := { num := 479, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 481, suffix := 0 }, tgt := { num := 481, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 482, suffix := 0 }, tgt := { num := 479, suffix := 0 }, tgtAyat := 2, tgtHuruf := 0 },
-  { src := { num := 482, suffix := 0 }, tgt := { num := 482, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 483, suffix := 0 }, tgt := { num := 483, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 484, suffix := 0 }, tgt := { num := 481, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 484, suffix := 0 }, tgt := { num := 482, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 484, suffix := 0 }, tgt := { num := 483, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 485, suffix := 0 }, tgt := { num := 482, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 485, suffix := 0 }, tgt := { num := 483, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 485, suffix := 0 }, tgt := { num := 86, suffix := 0 }, tgtAyat := 0, tgtHuruf := 1 },
-  { src := { num := 487, suffix := 0 }, tgt := { num := 486, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 488, suffix := 0 }, tgt := { num := 486, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 489, suffix := 0 }, tgt := { num := 486, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 490, suffix := 0 }, tgt := { num := 481, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 490, suffix := 0 }, tgt := { num := 486, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 490, suffix := 0 }, tgt := { num := 489, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 491, suffix := 0 }, tgt := { num := 486, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 491, suffix := 0 }, tgt := { num := 488, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 491, suffix := 0 }, tgt := { num := 489, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 491, suffix := 0 }, tgt := { num := 66, suffix := 0 }, tgtAyat := 1, tgtHuruf := 3 },
-  { src := { num := 491, suffix := 0 }, tgt := { num := 86, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 491, suffix := 0 }, tgt := { num := 86, suffix := 0 }, tgtAyat := 0, tgtHuruf := 6 },
-  { src := { num := 491, suffix := 0 }, tgt := { num := 491, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 494, suffix := 0 }, tgt := { num := 492, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 494, suffix := 0 }, tgt := { num := 493, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 503, suffix := 0 }, tgt := { num := 503, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 503, suffix := 0 }, tgt := { num := 503, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 510, suffix := 0 }, tgt := { num := 481, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 510, suffix := 0 }, tgt := { num := 492, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 510, suffix := 0 }, tgt := { num := 509, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 510, suffix := 0 }, tgt := { num := 509, suffix := 0 }, tgtAyat := 0, tgtHuruf := 2 },
-  { src := { num := 512, suffix := 0 }, tgt := { num := 511, suffix := 0 }, tgtAyat := 0, tgtHuruf := 3 },
-  { src := { num := 513, suffix := 0 }, tgt := { num := 511, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 513, suffix := 0 }, tgt := { num := 512, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 517, suffix := 0 }, tgt := { num := 512, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 518, suffix := 0 }, tgt := { num := 516, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 520, suffix := 0 }, tgt := { num := 481, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 520, suffix := 0 }, tgt := { num := 520, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 521, suffix := 0 }, tgt := { num := 521, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 526, suffix := 0 }, tgt := { num := 481, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 526, suffix := 0 }, tgt := { num := 521, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 526, suffix := 0 }, tgt := { num := 525, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 528, suffix := 0 }, tgt := { num := 528, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 531, suffix := 0 }, tgt := { num := 531, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 532, suffix := 0 }, tgt := { num := 532, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 538, suffix := 0 }, tgt := { num := 537, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 539, suffix := 0 }, tgt := { num := 539, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 543, suffix := 0 }, tgt := { num := 543, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 544, suffix := 0 }, tgt := { num := 542, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 544, suffix := 0 }, tgt := { num := 543, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 545, suffix := 0 }, tgt := { num := 542, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 545, suffix := 0 }, tgt := { num := 543, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 545, suffix := 0 }, tgt := { num := 542, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 545, suffix := 0 }, tgt := { num := 543, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 546, suffix := 0 }, tgt := { num := 542, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 546, suffix := 0 }, tgt := { num := 543, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 546, suffix := 0 }, tgt := { num := 546, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 553, suffix := 0 }, tgt := { num := 553, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 554, suffix := 0 }, tgt := { num := 553, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 554, suffix := 0 }, tgt := { num := 554, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 556, suffix := 0 }, tgt := { num := 556, suffix := 0 }, tgtAyat := 1, tgtHuruf := 3 },
-  { src := { num := 557, suffix := 0 }, tgt := { num := 547, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 557, suffix := 0 }, tgt := { num := 553, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 557, suffix := 0 }, tgt := { num := 556, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 559, suffix := 0 }, tgt := { num := 542, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 559, suffix := 0 }, tgt := { num := 543, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 560, suffix := 0 }, tgt := { num := 542, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 560, suffix := 0 }, tgt := { num := 543, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 562, suffix := 0 }, tgt := { num := 562, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 569, suffix := 0 }, tgt := { num := 569, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 574, suffix := 0 }, tgt := { num := 574, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 575, suffix := 0 }, tgt := { num := 575, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 575, suffix := 0 }, tgt := { num := 575, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 576, suffix := 0 }, tgt := { num := 576, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 576, suffix := 0 }, tgt := { num := 576, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 577, suffix := 0 }, tgt := { num := 577, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 577, suffix := 0 }, tgt := { num := 577, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 577, suffix := 0 }, tgt := { num := 577, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 578, suffix := 0 }, tgt := { num := 578, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 578, suffix := 0 }, tgt := { num := 578, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 578, suffix := 0 }, tgt := { num := 578, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 579, suffix := 0 }, tgt := { num := 579, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 580, suffix := 0 }, tgt := { num := 579, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 580, suffix := 0 }, tgt := { num := 580, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 584, suffix := 0 }, tgt := { num := 584, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 584, suffix := 0 }, tgt := { num := 584, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 588, suffix := 0 }, tgt := { num := 586, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 588, suffix := 0 }, tgt := { num := 587, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 588, suffix := 0 }, tgt := { num := 588, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 589, suffix := 0 }, tgt := { num := 589, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 589, suffix := 0 }, tgt := { num := 589, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 590, suffix := 0 }, tgt := { num := 590, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 590, suffix := 0 }, tgt := { num := 590, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 592, suffix := 0 }, tgt := { num := 86, suffix := 0 }, tgtAyat := 0, tgtHuruf := 1 },
-  { src := { num := 592, suffix := 0 }, tgt := { num := 592, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 593, suffix := 0 }, tgt := { num := 591, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 596, suffix := 0 }, tgt := { num := 594, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 596, suffix := 0 }, tgt := { num := 595, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 597, suffix := 0 }, tgt := { num := 66, suffix := 0 }, tgtAyat := 1, tgtHuruf := 6 },
-  { src := { num := 597, suffix := 0 }, tgt := { num := 597, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 605, suffix := 0 }, tgt := { num := 605, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 606, suffix := 0 }, tgt := { num := 606, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 607, suffix := 0 }, tgt := { num := 607, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 607, suffix := 0 }, tgt := { num := 607, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 609, suffix := 0 }, tgt := { num := 609, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 610, suffix := 0 }, tgt := { num := 610, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 613, suffix := 0 }, tgt := { num := 613, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 615, suffix := 0 }, tgt := { num := 615, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 306, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 307, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 603, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 604, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 605, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 606, suffix := 0 }, tgtAyat := 2, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 606, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 598, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 599, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 600, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 601, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 407, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 441, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 243, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 332, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 258, suffix := 0 }, tgtAyat := 2, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 244, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 245, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 234, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 235, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 236, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 237, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 238, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 239, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 345, suffix := 0 }, tgtAyat := 0, tgtHuruf := 1 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 463, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 464, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 465, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 345, suffix := 0 }, tgtAyat := 0, tgtHuruf := 2 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 609, suffix := 0 }, tgtAyat := 1, tgtHuruf := 1 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 609, suffix := 0 }, tgtAyat := 2, tgtHuruf := 1 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 610, suffix := 0 }, tgtAyat := 1, tgtHuruf := 1 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 610, suffix := 0 }, tgtAyat := 2, tgtHuruf := 1 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 609, suffix := 0 }, tgtAyat := 1, tgtHuruf := 2 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 609, suffix := 0 }, tgtAyat := 2, tgtHuruf := 2 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 610, suffix := 0 }, tgtAyat := 1, tgtHuruf := 2 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 610, suffix := 0 }, tgtAyat := 2, tgtHuruf := 2 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 609, suffix := 0 }, tgtAyat := 1, tgtHuruf := 3 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 609, suffix := 0 }, tgtAyat := 2, tgtHuruf := 3 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 610, suffix := 0 }, tgtAyat := 1, tgtHuruf := 3 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 610, suffix := 0 }, tgtAyat := 2, tgtHuruf := 3 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 607, suffix := 0 }, tgtAyat := 2, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 607, suffix := 0 }, tgtAyat := 1, tgtHuruf := 1 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 607, suffix := 0 }, tgtAyat := 1, tgtHuruf := 2 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 607, suffix := 0 }, tgtAyat := 1, tgtHuruf := 3 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 608, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 457, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 398, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 374, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 375, suffix := 0 }, tgtAyat := 0, tgtHuruf := 2 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 375, suffix := 0 }, tgtAyat := 0, tgtHuruf := 1 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 375, suffix := 0 }, tgtAyat := 0, tgtHuruf := 2 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 295, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 296, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 297, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 299, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 622, suffix := 0 }, tgtAyat := 1, tgtHuruf := 3 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 622, suffix := 0 }, tgtAyat := 1, tgtHuruf := 8 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 622, suffix := 0 }, tgtAyat := 1, tgtHuruf := 12 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 622, suffix := 0 }, tgtAyat := 1, tgtHuruf := 13 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 622, suffix := 0 }, tgtAyat := 1, tgtHuruf := 14 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 622, suffix := 0 }, tgtAyat := 1, tgtHuruf := 15 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 622, suffix := 0 }, tgtAyat := 1, tgtHuruf := 16 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 622, suffix := 0 }, tgtAyat := 1, tgtHuruf := 17 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 622, suffix := 0 }, tgtAyat := 1, tgtHuruf := 18 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 622, suffix := 0 }, tgtAyat := 1, tgtHuruf := 19 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 622, suffix := 0 }, tgtAyat := 1, tgtHuruf := 20 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 622, suffix := 0 }, tgtAyat := 1, tgtHuruf := 21 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 622, suffix := 0 }, tgtAyat := 1, tgtHuruf := 22 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 622, suffix := 0 }, tgtAyat := 1, tgtHuruf := 23 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 622, suffix := 0 }, tgtAyat := 1, tgtHuruf := 24 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 622, suffix := 0 }, tgtAyat := 1, tgtHuruf := 25 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 622, suffix := 0 }, tgtAyat := 1, tgtHuruf := 26 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 622, suffix := 0 }, tgtAyat := 1, tgtHuruf := 27 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 622, suffix := 0 }, tgtAyat := 1, tgtHuruf := 54 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 622, suffix := 0 }, tgtAyat := 1, tgtHuruf := 81 }
+noncomputable def patchOpsUU1_2026 : List PatchOp := [
+  .amend ⟨192,254,0,false,0,[],0⟩,
+  .amend ⟨512,62,8,false,0,[],0⟩,
+  .amend ⟨2368,0,0,false,0,[],0⟩,
+  .amend ⟨3136,6,0,false,0,[],0⟩,
+  .amend ⟨4224,126,0,false,126,[(1,126)],0⟩,
+  .amend ⟨4416,6,0,false,0,[],0⟩,
+  .amend ⟨4864,510,0,false,6,[(3,6)],0⟩,
+  .amend ⟨4928,0,0,false,0,[],0⟩,
+  .amend ⟨5248,62,0,false,0,[],8⟩,
+  .amend ⟨5312,6,0,false,0,[],0⟩,
+  .amend ⟨5376,0,0,false,0,[],0⟩,
+  .amend ⟨5760,14,0,false,14,[(1,14)],0⟩,
+  .amend ⟨5824,0,0,false,126,[],0⟩,
+  .amend ⟨6080,62,0,false,14,[(2,14)],0⟩,
+  .amend ⟨6336,30,0,false,0,[],0⟩,
+  .amend ⟨6400,126,36,false,0,[],0⟩,
+  .amend ⟨6464,0,0,false,0,[],0⟩,
+  .amend ⟨6592,254,0,false,62,[(1,62),(6,62)],0⟩,
+  .amend ⟨7680,510,0,false,8190,[(1,8190)],0⟩,
+  .amend ⟨7744,14,0,false,14,[(2,14)],0⟩,
+  .amend ⟨8448,6,0,false,510,[(1,510),(2,254)],0⟩,
+  .amend ⟨8704,14,0,false,62,[(1,62)],0⟩,
+  .amend ⟨12544,14,0,false,0,[],0⟩,
+  .amend ⟨15552,6,0,false,0,[],0⟩,
+  .amend ⟨16064,14,0,false,0,[],0⟩,
+  .amend ⟨16832,0,0,false,0,[],0⟩,
+  .amend ⟨16896,0,0,false,0,[],0⟩,
+  .amend ⟨17984,0,0,false,0,[],0⟩,
+  .amend ⟨18880,14,0,false,6,[(1,6)],0⟩,
+  .amend ⟨18944,0,0,false,0,[],0⟩,
+  .amend ⟨19008,0,0,false,0,[],0⟩,
+  .amend ⟨19136,0,0,false,0,[],0⟩,
+  .amend ⟨19200,6,0,false,14,[(1,14)],0⟩,
+  .amend ⟨21248,14,0,false,0,[],0⟩,
+  .amend ⟨24000,14,0,false,0,[],0⟩,
+  .amend ⟨25472,6,0,false,6,[(1,6)],0⟩,
+  .amend ⟨26048,6,0,false,0,[],0⟩,
+  .amend ⟨29120,6,0,false,0,[],0⟩,
+  .amend ⟨29248,0,0,false,0,[],0⟩,
+  .amend ⟨30272,4094,0,false,30,[(2,30),(3,14)],0⟩,
+  .amend ⟨33344,6,0,false,0,[],0⟩,
+  .amend ⟨38208,6,0,false,0,[],0⟩,
+  .insert ⟨38337,0,0,false,0,[],0⟩,
+  .amend ⟨38720,0,0,false,6,[],0⟩,
+  .amend ⟨38784,6,0,false,0,[],0⟩,
+  .amend ⟨38976,6,0,false,14,[(1,14),(2,14)],0⟩,
+  .amend ⟨39040,6,0,false,14,[(1,14),(2,14)],0⟩,
+  .amend ⟨39232,14,0,false,0,[],0⟩,
+  .delete 39360,
+  .delete 39424,
+  .amend ⟨39808,4194302,16384,false,2417851657243657127329790,[(1,2417851657243657127329790),(2,6),(4,62),(5,6),(6,6),(7,6),(10,62),(11,6),(13,126),(15,8190),(16,62),(17,6),(18,30),(21,30)],0⟩
 ]
 
-def edgesPost2026 : List RefEdge := [
-  { src := { num := 2, suffix := 0 }, tgt := { num := 1, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 2, suffix := 0 }, tgt := { num := 2, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 3, suffix := 0 }, tgt := { num := 3, suffix := 0 }, tgtAyat := 2, tgtHuruf := 0 },
-  { src := { num := 3, suffix := 0 }, tgt := { num := 3, suffix := 0 }, tgtAyat := 4, tgtHuruf := 0 },
-  { src := { num := 3, suffix := 0 }, tgt := { num := 3, suffix := 0 }, tgtAyat := 3, tgtHuruf := 0 },
-  { src := { num := 8, suffix := 0 }, tgt := { num := 8, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 8, suffix := 0 }, tgt := { num := 8, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 8, suffix := 0 }, tgt := { num := 8, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 9, suffix := 0 }, tgt := { num := 4, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 9, suffix := 0 }, tgt := { num := 8, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 16, suffix := 0 }, tgt := { num := 15, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 17, suffix := 0 }, tgt := { num := 17, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 18, suffix := 0 }, tgt := { num := 17, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 18, suffix := 0 }, tgt := { num := 18, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 21, suffix := 0 }, tgt := { num := 21, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 22, suffix := 0 }, tgt := { num := 20, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 22, suffix := 0 }, tgt := { num := 21, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 23, suffix := 0 }, tgt := { num := 23, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 23, suffix := 0 }, tgt := { num := 23, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 25, suffix := 0 }, tgt := { num := 25, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 25, suffix := 0 }, tgt := { num := 25, suffix := 0 }, tgtAyat := 2, tgtHuruf := 0 },
-  { src := { num := 25, suffix := 0 }, tgt := { num := 25, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 26, suffix := 0 }, tgt := { num := 26, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 26, suffix := 0 }, tgt := { num := 26, suffix := 0 }, tgtAyat := 2, tgtHuruf := 0 },
-  { src := { num := 28, suffix := 0 }, tgt := { num := 28, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 29, suffix := 0 }, tgt := { num := 29, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 35, suffix := 0 }, tgt := { num := 12, suffix := 0 }, tgtAyat := 2, tgtHuruf := 0 },
-  { src := { num := 45, suffix := 0 }, tgt := { num := 45, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 47, suffix := 0 }, tgt := { num := 46, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 48, suffix := 0 }, tgt := { num := 46, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 48, suffix := 0 }, tgt := { num := 47, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 49, suffix := 0 }, tgt := { num := 48, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 49, suffix := 0 }, tgt := { num := 49, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 53, suffix := 0 }, tgt := { num := 53, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 59, suffix := 0 }, tgt := { num := 58, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 60, suffix := 0 }, tgt := { num := 60, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 61, suffix := 0 }, tgt := { num := 61, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 62, suffix := 0 }, tgt := { num := 62, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 65, suffix := 0 }, tgt := { num := 64, suffix := 0 }, tgtAyat := 0, tgtHuruf := 1 },
-  { src := { num := 65, suffix := 0 }, tgt := { num := 65, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 66, suffix := 0 }, tgt := { num := 64, suffix := 0 }, tgtAyat := 0, tgtHuruf := 2 },
-  { src := { num := 66, suffix := 0 }, tgt := { num := 66, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 66, suffix := 0 }, tgt := { num := 66, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 66, suffix := 0 }, tgt := { num := 66, suffix := 0 }, tgtAyat := 1, tgtHuruf := 6 },
-  { src := { num := 67, suffix := 0 }, tgt := { num := 64, suffix := 0 }, tgtAyat := 0, tgtHuruf := 3 },
-  { src := { num := 69, suffix := 0 }, tgt := { num := 69, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 70, suffix := 0 }, tgt := { num := 51, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 70, suffix := 0 }, tgt := { num := 54, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 70, suffix := 0 }, tgt := { num := 70, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 71, suffix := 0 }, tgt := { num := 51, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 71, suffix := 0 }, tgt := { num := 54, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 71, suffix := 0 }, tgt := { num := 71, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 71, suffix := 0 }, tgt := { num := 71, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 71, suffix := 0 }, tgt := { num := 71, suffix := 0 }, tgtAyat := 2, tgtHuruf := 3 },
-  { src := { num := 72, suffix := 0 }, tgt := { num := 72, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 72, suffix := 0 }, tgt := { num := 72, suffix := 0 }, tgtAyat := 3, tgtHuruf := 0 },
-  { src := { num := 72, suffix := 0 }, tgt := { num := 72, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 73, suffix := 0 }, tgt := { num := 72, suffix := 0 }, tgtAyat := 3, tgtHuruf := 0 },
-  { src := { num := 73, suffix := 0 }, tgt := { num := 73, suffix := 0 }, tgtAyat := 1, tgtHuruf := 2 },
-  { src := { num := 73, suffix := 0 }, tgt := { num := 73, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 73, suffix := 0 }, tgt := { num := 73, suffix := 0 }, tgtAyat := 3, tgtHuruf := 0 },
-  { src := { num := 73, suffix := 0 }, tgt := { num := 73, suffix := 0 }, tgtAyat := 4, tgtHuruf := 0 },
-  { src := { num := 74, suffix := 0 }, tgt := { num := 74, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 74, suffix := 0 }, tgt := { num := 74, suffix := 0 }, tgtAyat := 2, tgtHuruf := 0 },
-  { src := { num := 75, suffix := 0 }, tgt := { num := 51, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 75, suffix := 0 }, tgt := { num := 54, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 75, suffix := 0 }, tgt := { num := 70, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 76, suffix := 0 }, tgt := { num := 75, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 76, suffix := 0 }, tgt := { num := 76, suffix := 0 }, tgtAyat := 2, tgtHuruf := 0 },
-  { src := { num := 76, suffix := 0 }, tgt := { num := 76, suffix := 0 }, tgtAyat := 2, tgtHuruf := 0 },
-  { src := { num := 76, suffix := 0 }, tgt := { num := 76, suffix := 0 }, tgtAyat := 4, tgtHuruf := 0 },
-  { src := { num := 80, suffix := 0 }, tgt := { num := 80, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 81, suffix := 0 }, tgt := { num := 81, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 81, suffix := 0 }, tgt := { num := 81, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 82, suffix := 0 }, tgt := { num := 81, suffix := 0 }, tgtAyat := 3, tgtHuruf := 0 },
-  { src := { num := 82, suffix := 0 }, tgt := { num := 82, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 82, suffix := 0 }, tgt := { num := 82, suffix := 0 }, tgtAyat := 2, tgtHuruf := 0 },
-  { src := { num := 83, suffix := 0 }, tgt := { num := 82, suffix := 0 }, tgtAyat := 3, tgtHuruf := 0 },
-  { src := { num := 85, suffix := 0 }, tgt := { num := 85, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 85, suffix := 0 }, tgt := { num := 85, suffix := 0 }, tgtAyat := 5, tgtHuruf := 0 },
-  { src := { num := 85, suffix := 0 }, tgt := { num := 85, suffix := 0 }, tgtAyat := 6, tgtHuruf := 0 },
-  { src := { num := 86, suffix := 0 }, tgt := { num := 66, suffix := 0 }, tgtAyat := 1, tgtHuruf := 1 },
-  { src := { num := 87, suffix := 0 }, tgt := { num := 86, suffix := 0 }, tgtAyat := 0, tgtHuruf := 1 },
-  { src := { num := 88, suffix := 0 }, tgt := { num := 86, suffix := 0 }, tgtAyat := 0, tgtHuruf := 4 },
-  { src := { num := 89, suffix := 0 }, tgt := { num := 86, suffix := 0 }, tgtAyat := 0, tgtHuruf := 7 },
-  { src := { num := 90, suffix := 0 }, tgt := { num := 90, suffix := 0 }, tgtAyat := 1, tgtHuruf := 2 },
-  { src := { num := 91, suffix := 0 }, tgt := { num := 66, suffix := 0 }, tgtAyat := 1, tgtHuruf := 2 },
-  { src := { num := 92, suffix := 0 }, tgt := { num := 91, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 92, suffix := 0 }, tgt := { num := 92, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 92, suffix := 0 }, tgt := { num := 92, suffix := 0 }, tgtAyat := 2, tgtHuruf := 0 },
-  { src := { num := 93, suffix := 0 }, tgt := { num := 93, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 94, suffix := 0 }, tgt := { num := 66, suffix := 0 }, tgtAyat := 1, tgtHuruf := 4 },
-  { src := { num := 94, suffix := 0 }, tgt := { num := 81, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 94, suffix := 0 }, tgt := { num := 83, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 94, suffix := 0 }, tgt := { num := 94, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 95, suffix := 0 }, tgt := { num := 95, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 96, suffix := 0 }, tgt := { num := 2, suffix := 0 }, tgtAyat := 2, tgtHuruf := 0 },
-  { src := { num := 96, suffix := 0 }, tgt := { num := 96, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 96, suffix := 0 }, tgt := { num := 96, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 96, suffix := 0 }, tgt := { num := 96, suffix := 0 }, tgtAyat := 3, tgtHuruf := 0 },
-  { src := { num := 97, suffix := 0 }, tgt := { num := 2, suffix := 0 }, tgtAyat := 2, tgtHuruf := 0 },
-  { src := { num := 99, suffix := 0 }, tgt := { num := 99, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 100, suffix := 0 }, tgt := { num := 99, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 100, suffix := 0 }, tgt := { num := 100, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 100, suffix := 0 }, tgt := { num := 100, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 103, suffix := 0 }, tgt := { num := 38, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 103, suffix := 0 }, tgt := { num := 39, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 103, suffix := 0 }, tgt := { num := 103, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 103, suffix := 0 }, tgt := { num := 103, suffix := 0 }, tgtAyat := 2, tgtHuruf := 0 },
-  { src := { num := 103, suffix := 0 }, tgt := { num := 103, suffix := 0 }, tgtAyat := 3, tgtHuruf := 0 },
-  { src := { num := 103, suffix := 0 }, tgt := { num := 103, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 104, suffix := 0 }, tgt := { num := 51, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 104, suffix := 0 }, tgt := { num := 54, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 105, suffix := 0 }, tgt := { num := 105, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 106, suffix := 0 }, tgt := { num := 106, suffix := 0 }, tgtAyat := 1, tgtHuruf := 3 },
-  { src := { num := 110, suffix := 0 }, tgt := { num := 110, suffix := 0 }, tgtAyat := 2, tgtHuruf := 0 },
-  { src := { num := 113, suffix := 0 }, tgt := { num := 113, suffix := 0 }, tgtAyat := 1, tgtHuruf := 4 },
-  { src := { num := 115, suffix := 0 }, tgt := { num := 114, suffix := 0 }, tgtAyat := 0, tgtHuruf := 1 },
-  { src := { num := 116, suffix := 0 }, tgt := { num := 114, suffix := 0 }, tgtAyat := 0, tgtHuruf := 2 },
-  { src := { num := 117, suffix := 0 }, tgt := { num := 112, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 117, suffix := 0 }, tgt := { num := 116, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 119, suffix := 0 }, tgt := { num := 118, suffix := 0 }, tgtAyat := 0, tgtHuruf := 1 },
-  { src := { num := 120, suffix := 0 }, tgt := { num := 118, suffix := 0 }, tgtAyat := 0, tgtHuruf := 2 },
-  { src := { num := 120, suffix := 0 }, tgt := { num := 92, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 120, suffix := 0 }, tgt := { num := 93, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 120, suffix := 0 }, tgt := { num := 120, suffix := 0 }, tgtAyat := 1, tgtHuruf := 8 },
-  { src := { num := 120, suffix := 0 }, tgt := { num := 120, suffix := 0 }, tgtAyat := 1, tgtHuruf := 1 },
-  { src := { num := 120, suffix := 0 }, tgt := { num := 120, suffix := 0 }, tgtAyat := 1, tgtHuruf := 6 },
-  { src := { num := 120, suffix := 0 }, tgt := { num := 120, suffix := 0 }, tgtAyat := 1, tgtHuruf := 7 },
-  { src := { num := 120, suffix := 0 }, tgt := { num := 120, suffix := 0 }, tgtAyat := 1, tgtHuruf := 4 },
-  { src := { num := 120, suffix := 0 }, tgt := { num := 120, suffix := 0 }, tgtAyat := 1, tgtHuruf := 4 },
-  { src := { num := 120, suffix := 0 }, tgt := { num := 120, suffix := 0 }, tgtAyat := 7, tgtHuruf := 0 },
-  { src := { num := 122, suffix := 0 }, tgt := { num := 122, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 122, suffix := 0 }, tgt := { num := 122, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 122, suffix := 0 }, tgt := { num := 122, suffix := 0 }, tgtAyat := 3, tgtHuruf := 0 },
-  { src := { num := 126, suffix := 0 }, tgt := { num := 126, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 127, suffix := 0 }, tgt := { num := 127, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 128, suffix := 0 }, tgt := { num := 128, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 128, suffix := 0 }, tgt := { num := 128, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 130, suffix := 0 }, tgt := { num := 127, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 130, suffix := 0 }, tgt := { num := 129, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 130, suffix := 0 }, tgt := { num := 130, suffix := 0 }, tgtAyat := 1, tgtHuruf := 3 },
-  { src := { num := 131, suffix := 0 }, tgt := { num := 125, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 131, suffix := 0 }, tgt := { num := 130, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 131, suffix := 0 }, tgt := { num := 131, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 133, suffix := 0 }, tgt := { num := 132, suffix := 0 }, tgtAyat := 1, tgtHuruf := 4 },
-  { src := { num := 133, suffix := 0 }, tgt := { num := 132, suffix := 0 }, tgtAyat := 1, tgtHuruf := 4 },
-  { src := { num := 133, suffix := 0 }, tgt := { num := 133, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 135, suffix := 0 }, tgt := { num := 134, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 136, suffix := 0 }, tgt := { num := 121, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 136, suffix := 0 }, tgt := { num := 132, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 136, suffix := 0 }, tgt := { num := 136, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 137, suffix := 0 }, tgt := { num := 450, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 137, suffix := 0 }, tgt := { num := 451, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 137, suffix := 0 }, tgt := { num := 452, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 138, suffix := 0 }, tgt := { num := 138, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 142, suffix := 0 }, tgt := { num := 136, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 142, suffix := 0 }, tgt := { num := 101, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 142, suffix := 0 }, tgt := { num := 136, suffix := 0 }, tgtAyat := 1, tgtHuruf := 5 },
-  { src := { num := 188, suffix := 0 }, tgt := { num := 188, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 188, suffix := 0 }, tgt := { num := 188, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 188, suffix := 0 }, tgt := { num := 188, suffix := 0 }, tgtAyat := 3, tgtHuruf := 0 },
-  { src := { num := 188, suffix := 0 }, tgt := { num := 188, suffix := 0 }, tgtAyat := 3, tgtHuruf := 0 },
-  { src := { num := 190, suffix := 0 }, tgt := { num := 190, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 193, suffix := 0 }, tgt := { num := 193, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 194, suffix := 0 }, tgt := { num := 194, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 195, suffix := 0 }, tgt := { num := 195, suffix := 0 }, tgtAyat := 1, tgtHuruf := 2 },
-  { src := { num := 196, suffix := 0 }, tgt := { num := 191, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 196, suffix := 0 }, tgt := { num := 193, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 196, suffix := 0 }, tgt := { num := 194, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 199, suffix := 0 }, tgt := { num := 199, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 203, suffix := 0 }, tgt := { num := 203, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 206, suffix := 0 }, tgt := { num := 205, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 207, suffix := 0 }, tgt := { num := 205, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 208, suffix := 0 }, tgt := { num := 205, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 209, suffix := 0 }, tgt := { num := 197, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 209, suffix := 0 }, tgt := { num := 202, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 209, suffix := 0 }, tgt := { num := 205, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 209, suffix := 0 }, tgt := { num := 206, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 209, suffix := 0 }, tgt := { num := 208, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 209, suffix := 0 }, tgt := { num := 197, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 209, suffix := 0 }, tgt := { num := 202, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 209, suffix := 0 }, tgt := { num := 205, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 209, suffix := 0 }, tgt := { num := 206, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 209, suffix := 0 }, tgt := { num := 208, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 212, suffix := 0 }, tgt := { num := 212, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 212, suffix := 0 }, tgt := { num := 212, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 215, suffix := 0 }, tgt := { num := 210, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 215, suffix := 0 }, tgt := { num := 214, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 216, suffix := 0 }, tgt := { num := 210, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 216, suffix := 0 }, tgt := { num := 212, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 218, suffix := 0 }, tgt := { num := 218, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 220, suffix := 0 }, tgt := { num := 218, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 220, suffix := 0 }, tgt := { num := 219, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 220, suffix := 0 }, tgt := { num := 220, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 223, suffix := 0 }, tgt := { num := 221, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 223, suffix := 0 }, tgt := { num := 222, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 228, suffix := 0 }, tgt := { num := 86, suffix := 0 }, tgtAyat := 0, tgtHuruf := 6 },
-  { src := { num := 228, suffix := 0 }, tgt := { num := 228, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 229, suffix := 0 }, tgt := { num := 226, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 229, suffix := 0 }, tgt := { num := 228, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 229, suffix := 0 }, tgt := { num := 229, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 230, suffix := 0 }, tgt := { num := 226, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 230, suffix := 0 }, tgt := { num := 228, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 240, suffix := 0 }, tgt := { num := 240, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 240, suffix := 0 }, tgt := { num := 240, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 240, suffix := 0 }, tgt := { num := 240, suffix := 0 }, tgtAyat := 3, tgtHuruf := 0 },
-  { src := { num := 241, suffix := 0 }, tgt := { num := 241, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 241, suffix := 0 }, tgt := { num := 241, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 241, suffix := 0 }, tgt := { num := 241, suffix := 0 }, tgtAyat := 3, tgtHuruf := 0 },
-  { src := { num := 243, suffix := 0 }, tgt := { num := 86, suffix := 0 }, tgtAyat := 0, tgtHuruf := 6 },
-  { src := { num := 243, suffix := 0 }, tgt := { num := 243, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 248, suffix := 0 }, tgt := { num := 20, suffix := 0 }, tgtAyat := 0, tgtHuruf := 4 },
-  { src := { num := 248, suffix := 0 }, tgt := { num := 248, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 248, suffix := 0 }, tgt := { num := 248, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 250, suffix := 0 }, tgt := { num := 86, suffix := 0 }, tgtAyat := 0, tgtHuruf := 6 },
-  { src := { num := 250, suffix := 0 }, tgt := { num := 250, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 251, suffix := 0 }, tgt := { num := 86, suffix := 0 }, tgtAyat := 0, tgtHuruf := 6 },
-  { src := { num := 251, suffix := 0 }, tgt := { num := 251, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 251, suffix := 0 }, tgt := { num := 251, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 252, suffix := 0 }, tgt := { num := 252, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 253, suffix := 0 }, tgt := { num := 191, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 253, suffix := 0 }, tgt := { num := 194, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 253, suffix := 0 }, tgt := { num := 205, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 253, suffix := 0 }, tgt := { num := 208, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 253, suffix := 0 }, tgt := { num := 212, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 253, suffix := 0 }, tgt := { num := 308, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 253, suffix := 0 }, tgt := { num := 310, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 254, suffix := 0 }, tgt := { num := 191, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 254, suffix := 0 }, tgt := { num := 198, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 254, suffix := 0 }, tgt := { num := 200, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 254, suffix := 0 }, tgt := { num := 202, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 254, suffix := 0 }, tgt := { num := 205, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 254, suffix := 0 }, tgt := { num := 206, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 254, suffix := 0 }, tgt := { num := 208, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 254, suffix := 0 }, tgt := { num := 211, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 254, suffix := 0 }, tgt := { num := 217, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 254, suffix := 0 }, tgt := { num := 254, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 254, suffix := 0 }, tgt := { num := 254, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 255, suffix := 0 }, tgt := { num := 253, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 255, suffix := 0 }, tgt := { num := 254, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 257, suffix := 0 }, tgt := { num := 257, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 257, suffix := 0 }, tgt := { num := 257, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 257, suffix := 0 }, tgt := { num := 257, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 258, suffix := 0 }, tgt := { num := 31, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 258, suffix := 0 }, tgt := { num := 32, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 258, suffix := 0 }, tgt := { num := 258, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 258, suffix := 0 }, tgt := { num := 258, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 260, suffix := 0 }, tgt := { num := 260, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 260, suffix := 0 }, tgt := { num := 260, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 260, suffix := 0 }, tgt := { num := 260, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 261, suffix := 0 }, tgt := { num := 261, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 262, suffix := 0 }, tgt := { num := 66, suffix := 0 }, tgtAyat := 1, tgtHuruf := 4 },
-  { src := { num := 262, suffix := 0 }, tgt := { num := 262, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 262, suffix := 0 }, tgt := { num := 262, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 262, suffix := 0 }, tgt := { num := 262, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 262, suffix := 0 }, tgt := { num := 262, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 274, suffix := 0 }, tgt := { num := 274, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 278, suffix := 0 }, tgt := { num := 278, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 278, suffix := 0 }, tgt := { num := 278, suffix := 0 }, tgtAyat := 2, tgtHuruf := 0 },
-  { src := { num := 278, suffix := 0 }, tgt := { num := 278, suffix := 0 }, tgtAyat := 2, tgtHuruf := 0 },
-  { src := { num := 280, suffix := 0 }, tgt := { num := 280, suffix := 0 }, tgtAyat := 1, tgtHuruf := 2 },
-  { src := { num := 280, suffix := 0 }, tgt := { num := 280, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 282, suffix := 0 }, tgt := { num := 282, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 282, suffix := 0 }, tgt := { num := 282, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 289, suffix := 0 }, tgt := { num := 289, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 289, suffix := 0 }, tgt := { num := 289, suffix := 0 }, tgtAyat := 2, tgtHuruf := 0 },
-  { src := { num := 291, suffix := 0 }, tgt := { num := 291, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 292, suffix := 0 }, tgt := { num := 292, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 293, suffix := 0 }, tgt := { num := 293, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 293, suffix := 0 }, tgt := { num := 293, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 293, suffix := 0 }, tgt := { num := 293, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 295, suffix := 0 }, tgt := { num := 295, suffix := 0 }, tgtAyat := 1, tgtHuruf := 1 },
-  { src := { num := 295, suffix := 0 }, tgt := { num := 295, suffix := 0 }, tgtAyat := 1, tgtHuruf := 1 },
-  { src := { num := 300, suffix := 0 }, tgt := { num := 300, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 301, suffix := 0 }, tgt := { num := 300, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 301, suffix := 0 }, tgt := { num := 86, suffix := 0 }, tgtAyat := 0, tgtHuruf := 6 },
-  { src := { num := 301, suffix := 0 }, tgt := { num := 301, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 307, suffix := 0 }, tgt := { num := 307, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 308, suffix := 0 }, tgt := { num := 308, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 308, suffix := 0 }, tgt := { num := 308, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 309, suffix := 0 }, tgt := { num := 308, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 323, suffix := 0 }, tgt := { num := 323, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 323, suffix := 0 }, tgt := { num := 323, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 324, suffix := 0 }, tgt := { num := 324, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 324, suffix := 0 }, tgt := { num := 324, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 337, suffix := 0 }, tgt := { num := 337, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 337, suffix := 0 }, tgt := { num := 337, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 340, suffix := 0 }, tgt := { num := 340, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 342, suffix := 0 }, tgt := { num := 342, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 342, suffix := 0 }, tgt := { num := 342, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 343, suffix := 0 }, tgt := { num := 343, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 343, suffix := 0 }, tgt := { num := 343, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 346, suffix := 0 }, tgt := { num := 346, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 349, suffix := 0 }, tgt := { num := 347, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 349, suffix := 0 }, tgt := { num := 348, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 350, suffix := 0 }, tgt := { num := 347, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 358, suffix := 0 }, tgt := { num := 358, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 359, suffix := 0 }, tgt := { num := 359, suffix := 0 }, tgtAyat := 1, tgtHuruf := 2 },
-  { src := { num := 364, suffix := 0 }, tgt := { num := 364, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 364, suffix := 0 }, tgt := { num := 364, suffix := 0 }, tgtAyat := 2, tgtHuruf := 0 },
-  { src := { num := 367, suffix := 0 }, tgt := { num := 289, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 367, suffix := 0 }, tgt := { num := 364, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 367, suffix := 0 }, tgt := { num := 366, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 368, suffix := 0 }, tgt := { num := 20, suffix := 0 }, tgtAyat := 0, tgtHuruf := 2 },
-  { src := { num := 368, suffix := 0 }, tgt := { num := 21, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 369, suffix := 0 }, tgt := { num := 20, suffix := 0 }, tgtAyat := 0, tgtHuruf := 2 },
-  { src := { num := 369, suffix := 0 }, tgt := { num := 21, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 372, suffix := 0 }, tgt := { num := 372, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 373, suffix := 0 }, tgt := { num := 86, suffix := 0 }, tgtAyat := 0, tgtHuruf := 1 },
-  { src := { num := 373, suffix := 0 }, tgt := { num := 373, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 373, suffix := 0 }, tgt := { num := 373, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 375, suffix := 0 }, tgt := { num := 374, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 375, suffix := 0 }, tgt := { num := 374, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 375, suffix := 0 }, tgt := { num := 374, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 378, suffix := 0 }, tgt := { num := 375, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 378, suffix := 0 }, tgt := { num := 377, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 381, suffix := 0 }, tgt := { num := 374, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 381, suffix := 0 }, tgt := { num := 377, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 381, suffix := 0 }, tgt := { num := 86, suffix := 0 }, tgtAyat := 0, tgtHuruf := 1 },
-  { src := { num := 381, suffix := 0 }, tgt := { num := 381, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 384, suffix := 0 }, tgt := { num := 66, suffix := 0 }, tgtAyat := 1, tgtHuruf := 3 },
-  { src := { num := 384, suffix := 0 }, tgt := { num := 384, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 385, suffix := 0 }, tgt := { num := 66, suffix := 0 }, tgtAyat := 1, tgtHuruf := 3 },
-  { src := { num := 385, suffix := 0 }, tgt := { num := 385, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 386, suffix := 0 }, tgt := { num := 66, suffix := 0 }, tgtAyat := 1, tgtHuruf := 3 },
-  { src := { num := 386, suffix := 0 }, tgt := { num := 386, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 387, suffix := 0 }, tgt := { num := 66, suffix := 0 }, tgtAyat := 1, tgtHuruf := 3 },
-  { src := { num := 387, suffix := 0 }, tgt := { num := 387, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 388, suffix := 0 }, tgt := { num := 384, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 388, suffix := 0 }, tgt := { num := 385, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 388, suffix := 0 }, tgt := { num := 66, suffix := 0 }, tgtAyat := 1, tgtHuruf := 4 },
-  { src := { num := 388, suffix := 0 }, tgt := { num := 388, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 388, suffix := 0 }, tgt := { num := 388, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 389, suffix := 0 }, tgt := { num := 382, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 389, suffix := 0 }, tgt := { num := 384, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 389, suffix := 0 }, tgt := { num := 385, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 389, suffix := 0 }, tgt := { num := 388, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 390, suffix := 0 }, tgt := { num := 382, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 390, suffix := 0 }, tgt := { num := 390, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 392, suffix := 0 }, tgt := { num := 392, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 392, suffix := 0 }, tgt := { num := 392, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 393, suffix := 0 }, tgt := { num := 392, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 393, suffix := 0 }, tgt := { num := 393, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 395, suffix := 0 }, tgt := { num := 395, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 395, suffix := 0 }, tgt := { num := 395, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 398, suffix := 0 }, tgt := { num := 398, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 402, suffix := 0 }, tgt := { num := 402, suffix := 0 }, tgtAyat := 1, tgtHuruf := 1 },
-  { src := { num := 405, suffix := 0 }, tgt := { num := 403, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 405, suffix := 0 }, tgt := { num := 86, suffix := 0 }, tgtAyat := 0, tgtHuruf := 4 },
-  { src := { num := 407, suffix := 0 }, tgt := { num := 407, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 410, suffix := 0 }, tgt := { num := 408, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 410, suffix := 0 }, tgt := { num := 409, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 410, suffix := 0 }, tgt := { num := 410, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 411, suffix := 0 }, tgt := { num := 25, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 411, suffix := 0 }, tgt := { num := 26, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 411, suffix := 0 }, tgt := { num := 30, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 411, suffix := 0 }, tgt := { num := 411, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 411, suffix := 0 }, tgt := { num := 411, suffix := 0 }, tgtAyat := 2, tgtHuruf := 0 },
-  { src := { num := 412, suffix := 0 }, tgt := { num := 25, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 412, suffix := 0 }, tgt := { num := 26, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 412, suffix := 0 }, tgt := { num := 30, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 412, suffix := 0 }, tgt := { num := 412, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 412, suffix := 0 }, tgt := { num := 412, suffix := 0 }, tgtAyat := 2, tgtHuruf := 0 },
-  { src := { num := 416, suffix := 0 }, tgt := { num := 414, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 416, suffix := 0 }, tgt := { num := 415, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 416, suffix := 0 }, tgt := { num := 414, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 416, suffix := 0 }, tgt := { num := 415, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 419, suffix := 0 }, tgt := { num := 419, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 421, suffix := 0 }, tgt := { num := 419, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 421, suffix := 0 }, tgt := { num := 420, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 422, suffix := 0 }, tgt := { num := 422, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 423, suffix := 0 }, tgt := { num := 414, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 423, suffix := 0 }, tgt := { num := 422, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 424, suffix := 0 }, tgt := { num := 86, suffix := 0 }, tgtAyat := 0, tgtHuruf := 6 },
-  { src := { num := 424, suffix := 0 }, tgt := { num := 424, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 424, suffix := 0 }, tgt := { num := 424, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 425, suffix := 0 }, tgt := { num := 425, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 426, suffix := 0 }, tgt := { num := 86, suffix := 0 }, tgtAyat := 0, tgtHuruf := 6 },
-  { src := { num := 426, suffix := 0 }, tgt := { num := 426, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 428, suffix := 0 }, tgt := { num := 428, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 428, suffix := 0 }, tgt := { num := 428, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 429, suffix := 0 }, tgt := { num := 429, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 429, suffix := 0 }, tgt := { num := 429, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 429, suffix := 0 }, tgt := { num := 429, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 430, suffix := 0 }, tgt := { num := 429, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 431, suffix := 0 }, tgt := { num := 428, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 431, suffix := 0 }, tgt := { num := 429, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 431, suffix := 0 }, tgt := { num := 86, suffix := 0 }, tgtAyat := 0, tgtHuruf := 4 },
-  { src := { num := 433, suffix := 0 }, tgt := { num := 433, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 433, suffix := 0 }, tgt := { num := 433, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 434, suffix := 0 }, tgt := { num := 433, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 434, suffix := 0 }, tgt := { num := 434, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 434, suffix := 0 }, tgt := { num := 434, suffix := 0 }, tgtAyat := 2, tgtHuruf := 0 },
-  { src := { num := 435, suffix := 0 }, tgt := { num := 434, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 437, suffix := 0 }, tgt := { num := 86, suffix := 0 }, tgtAyat := 0, tgtHuruf := 1 },
-  { src := { num := 437, suffix := 0 }, tgt := { num := 437, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 439, suffix := 0 }, tgt := { num := 86, suffix := 0 }, tgtAyat := 0, tgtHuruf := 6 },
-  { src := { num := 439, suffix := 0 }, tgt := { num := 439, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 439, suffix := 0 }, tgt := { num := 439, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 440, suffix := 0 }, tgt := { num := 433, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 440, suffix := 0 }, tgt := { num := 434, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 440, suffix := 0 }, tgt := { num := 436, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 440, suffix := 0 }, tgt := { num := 438, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 441, suffix := 0 }, tgt := { num := 433, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 441, suffix := 0 }, tgt := { num := 439, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 441, suffix := 0 }, tgt := { num := 433, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 441, suffix := 0 }, tgt := { num := 434, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 441, suffix := 0 }, tgt := { num := 436, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 442, suffix := 0 }, tgt := { num := 434, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 442, suffix := 0 }, tgt := { num := 436, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 442, suffix := 0 }, tgt := { num := 439, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 442, suffix := 0 }, tgt := { num := 86, suffix := 0 }, tgtAyat := 0, tgtHuruf := 1 },
-  { src := { num := 443, suffix := 0 }, tgt := { num := 443, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 444, suffix := 0 }, tgt := { num := 444, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 445, suffix := 0 }, tgt := { num := 443, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 445, suffix := 0 }, tgt := { num := 444, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 445, suffix := 0 }, tgt := { num := 86, suffix := 0 }, tgtAyat := 0, tgtHuruf := 1 },
-  { src := { num := 446, suffix := 0 }, tgt := { num := 446, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 446, suffix := 0 }, tgt := { num := 446, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 446, suffix := 0 }, tgt := { num := 446, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 447, suffix := 0 }, tgt := { num := 447, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 447, suffix := 0 }, tgt := { num := 447, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 448, suffix := 0 }, tgt := { num := 448, suffix := 0 }, tgtAyat := 1, tgtHuruf := 2 },
-  { src := { num := 449, suffix := 0 }, tgt := { num := 449, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 452, suffix := 0 }, tgt := { num := 452, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 453, suffix := 0 }, tgt := { num := 453, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 454, suffix := 0 }, tgt := { num := 454, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 454, suffix := 0 }, tgt := { num := 454, suffix := 0 }, tgtAyat := 2, tgtHuruf := 0 },
-  { src := { num := 455, suffix := 0 }, tgt := { num := 455, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 456, suffix := 0 }, tgt := { num := 446, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 456, suffix := 0 }, tgt := { num := 450, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 456, suffix := 0 }, tgt := { num := 455, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 456, suffix := 0 }, tgt := { num := 86, suffix := 0 }, tgtAyat := 0, tgtHuruf := 1 },
-  { src := { num := 458, suffix := 0 }, tgt := { num := 458, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 460, suffix := 0 }, tgt := { num := 458, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 460, suffix := 0 }, tgt := { num := 459, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 460, suffix := 0 }, tgt := { num := 460, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 463, suffix := 0 }, tgt := { num := 463, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 464, suffix := 0 }, tgt := { num := 464, suffix := 0 }, tgtAyat := 1, tgtHuruf := 1 },
-  { src := { num := 464, suffix := 0 }, tgt := { num := 464, suffix := 0 }, tgtAyat := 1, tgtHuruf := 2 },
-  { src := { num := 465, suffix := 0 }, tgt := { num := 464, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 465, suffix := 0 }, tgt := { num := 86, suffix := 0 }, tgtAyat := 0, tgtHuruf := 1 },
-  { src := { num := 465, suffix := 0 }, tgt := { num := 463, suffix := 0 }, tgtAyat := 2, tgtHuruf := 0 },
-  { src := { num := 465, suffix := 0 }, tgt := { num := 465, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 466, suffix := 0 }, tgt := { num := 466, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 466, suffix := 0 }, tgt := { num := 466, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 466, suffix := 0 }, tgt := { num := 466, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 466, suffix := 0 }, tgt := { num := 466, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 467, suffix := 0 }, tgt := { num := 467, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 467, suffix := 0 }, tgt := { num := 467, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 468, suffix := 0 }, tgt := { num := 468, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 469, suffix := 0 }, tgt := { num := 469, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 470, suffix := 0 }, tgt := { num := 466, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 470, suffix := 0 }, tgt := { num := 469, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 471, suffix := 0 }, tgt := { num := 467, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 471, suffix := 0 }, tgt := { num := 470, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 471, suffix := 0 }, tgt := { num := 471, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 471, suffix := 0 }, tgt := { num := 471, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 473, suffix := 0 }, tgt := { num := 473, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 473, suffix := 0 }, tgt := { num := 473, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 473, suffix := 0 }, tgt := { num := 473, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 473, suffix := 0 }, tgt := { num := 473, suffix := 0 }, tgtAyat := 4, tgtHuruf := 0 },
-  { src := { num := 473, suffix := 0 }, tgt := { num := 473, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 473, suffix := 0 }, tgt := { num := 473, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 473, suffix := 0 }, tgt := { num := 473, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 473, suffix := 0 }, tgt := { num := 473, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 473, suffix := 0 }, tgt := { num := 473, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 473, suffix := 0 }, tgt := { num := 473, suffix := 0 }, tgtAyat := 4, tgtHuruf := 0 },
-  { src := { num := 473, suffix := 0 }, tgt := { num := 473, suffix := 0 }, tgtAyat := 4, tgtHuruf := 0 },
-  { src := { num := 473, suffix := 0 }, tgt := { num := 473, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 473, suffix := 0 }, tgt := { num := 473, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 475, suffix := 0 }, tgt := { num := 474, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 475, suffix := 0 }, tgt := { num := 66, suffix := 0 }, tgtAyat := 1, tgtHuruf := 3 },
-  { src := { num := 475, suffix := 0 }, tgt := { num := 86, suffix := 0 }, tgtAyat := 0, tgtHuruf := 6 },
-  { src := { num := 475, suffix := 0 }, tgt := { num := 475, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 477, suffix := 0 }, tgt := { num := 477, suffix := 0 }, tgtAyat := 1, tgtHuruf := 5 },
-  { src := { num := 477, suffix := 0 }, tgt := { num := 477, suffix := 0 }, tgtAyat := 1, tgtHuruf := 6 },
-  { src := { num := 478, suffix := 0 }, tgt := { num := 476, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 478, suffix := 0 }, tgt := { num := 477, suffix := 0 }, tgtAyat := 1, tgtHuruf := 6 },
-  { src := { num := 479, suffix := 0 }, tgt := { num := 479, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 479, suffix := 0 }, tgt := { num := 479, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 479, suffix := 0 }, tgt := { num := 479, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 479, suffix := 0 }, tgt := { num := 479, suffix := 0 }, tgtAyat := 2, tgtHuruf := 1 },
-  { src := { num := 480, suffix := 0 }, tgt := { num := 476, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 480, suffix := 0 }, tgt := { num := 479, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 480, suffix := 0 }, tgt := { num := 86, suffix := 0 }, tgtAyat := 0, tgtHuruf := 1 },
-  { src := { num := 481, suffix := 0 }, tgt := { num := 476, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 481, suffix := 0 }, tgt := { num := 479, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 481, suffix := 0 }, tgt := { num := 481, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 482, suffix := 0 }, tgt := { num := 479, suffix := 0 }, tgtAyat := 2, tgtHuruf := 0 },
-  { src := { num := 482, suffix := 0 }, tgt := { num := 482, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 483, suffix := 0 }, tgt := { num := 483, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 484, suffix := 0 }, tgt := { num := 481, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 484, suffix := 0 }, tgt := { num := 482, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 484, suffix := 0 }, tgt := { num := 483, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 485, suffix := 0 }, tgt := { num := 482, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 485, suffix := 0 }, tgt := { num := 483, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 485, suffix := 0 }, tgt := { num := 86, suffix := 0 }, tgtAyat := 0, tgtHuruf := 1 },
-  { src := { num := 487, suffix := 0 }, tgt := { num := 486, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 488, suffix := 0 }, tgt := { num := 486, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 489, suffix := 0 }, tgt := { num := 486, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 490, suffix := 0 }, tgt := { num := 481, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 490, suffix := 0 }, tgt := { num := 486, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 490, suffix := 0 }, tgt := { num := 489, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 491, suffix := 0 }, tgt := { num := 486, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 491, suffix := 0 }, tgt := { num := 488, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 491, suffix := 0 }, tgt := { num := 489, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 491, suffix := 0 }, tgt := { num := 66, suffix := 0 }, tgtAyat := 1, tgtHuruf := 3 },
-  { src := { num := 491, suffix := 0 }, tgt := { num := 86, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 491, suffix := 0 }, tgt := { num := 86, suffix := 0 }, tgtAyat := 0, tgtHuruf := 6 },
-  { src := { num := 491, suffix := 0 }, tgt := { num := 491, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 494, suffix := 0 }, tgt := { num := 492, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 494, suffix := 0 }, tgt := { num := 493, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 503, suffix := 0 }, tgt := { num := 503, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 503, suffix := 0 }, tgt := { num := 503, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 510, suffix := 0 }, tgt := { num := 481, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 510, suffix := 0 }, tgt := { num := 492, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 510, suffix := 0 }, tgt := { num := 509, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 510, suffix := 0 }, tgt := { num := 509, suffix := 0 }, tgtAyat := 0, tgtHuruf := 2 },
-  { src := { num := 512, suffix := 0 }, tgt := { num := 511, suffix := 0 }, tgtAyat := 0, tgtHuruf := 3 },
-  { src := { num := 513, suffix := 0 }, tgt := { num := 511, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 513, suffix := 0 }, tgt := { num := 512, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 517, suffix := 0 }, tgt := { num := 512, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 518, suffix := 0 }, tgt := { num := 516, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 520, suffix := 0 }, tgt := { num := 481, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 520, suffix := 0 }, tgt := { num := 520, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 521, suffix := 0 }, tgt := { num := 521, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 526, suffix := 0 }, tgt := { num := 481, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 526, suffix := 0 }, tgt := { num := 521, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 526, suffix := 0 }, tgt := { num := 525, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 528, suffix := 0 }, tgt := { num := 528, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 531, suffix := 0 }, tgt := { num := 531, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 532, suffix := 0 }, tgt := { num := 532, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 538, suffix := 0 }, tgt := { num := 537, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 539, suffix := 0 }, tgt := { num := 539, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 543, suffix := 0 }, tgt := { num := 543, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 544, suffix := 0 }, tgt := { num := 542, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 544, suffix := 0 }, tgt := { num := 543, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 545, suffix := 0 }, tgt := { num := 542, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 545, suffix := 0 }, tgt := { num := 543, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 545, suffix := 0 }, tgt := { num := 542, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 545, suffix := 0 }, tgt := { num := 543, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 546, suffix := 0 }, tgt := { num := 542, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 546, suffix := 0 }, tgt := { num := 543, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 546, suffix := 0 }, tgt := { num := 546, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 553, suffix := 0 }, tgt := { num := 553, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 554, suffix := 0 }, tgt := { num := 553, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 554, suffix := 0 }, tgt := { num := 554, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 556, suffix := 0 }, tgt := { num := 556, suffix := 0 }, tgtAyat := 1, tgtHuruf := 3 },
-  { src := { num := 557, suffix := 0 }, tgt := { num := 547, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 557, suffix := 0 }, tgt := { num := 553, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 557, suffix := 0 }, tgt := { num := 556, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 559, suffix := 0 }, tgt := { num := 542, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 559, suffix := 0 }, tgt := { num := 543, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 560, suffix := 0 }, tgt := { num := 542, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 560, suffix := 0 }, tgt := { num := 543, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 562, suffix := 0 }, tgt := { num := 562, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 569, suffix := 0 }, tgt := { num := 569, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 574, suffix := 0 }, tgt := { num := 574, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 575, suffix := 0 }, tgt := { num := 575, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 575, suffix := 0 }, tgt := { num := 575, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 576, suffix := 0 }, tgt := { num := 576, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 576, suffix := 0 }, tgt := { num := 576, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 577, suffix := 0 }, tgt := { num := 577, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 577, suffix := 0 }, tgt := { num := 577, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 577, suffix := 0 }, tgt := { num := 577, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 578, suffix := 0 }, tgt := { num := 578, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 578, suffix := 0 }, tgt := { num := 578, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 578, suffix := 0 }, tgt := { num := 578, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 579, suffix := 0 }, tgt := { num := 579, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 580, suffix := 0 }, tgt := { num := 579, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 580, suffix := 0 }, tgt := { num := 580, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 584, suffix := 0 }, tgt := { num := 584, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 584, suffix := 0 }, tgt := { num := 584, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 588, suffix := 0 }, tgt := { num := 586, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 588, suffix := 0 }, tgt := { num := 587, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 588, suffix := 0 }, tgt := { num := 588, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 589, suffix := 0 }, tgt := { num := 589, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 589, suffix := 0 }, tgt := { num := 589, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 590, suffix := 0 }, tgt := { num := 590, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 590, suffix := 0 }, tgt := { num := 590, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 592, suffix := 0 }, tgt := { num := 86, suffix := 0 }, tgtAyat := 0, tgtHuruf := 1 },
-  { src := { num := 592, suffix := 0 }, tgt := { num := 592, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 593, suffix := 0 }, tgt := { num := 591, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 596, suffix := 0 }, tgt := { num := 594, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 596, suffix := 0 }, tgt := { num := 595, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 597, suffix := 0 }, tgt := { num := 66, suffix := 0 }, tgtAyat := 1, tgtHuruf := 6 },
-  { src := { num := 597, suffix := 0 }, tgt := { num := 120, suffix := 0 }, tgtAyat := 1, tgtHuruf := 4 },
-  { src := { num := 597, suffix := 0 }, tgt := { num := 597, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 606, suffix := 0 }, tgt := { num := 606, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 607, suffix := 0 }, tgt := { num := 607, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 607, suffix := 0 }, tgt := { num := 607, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 609, suffix := 0 }, tgt := { num := 609, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 610, suffix := 0 }, tgt := { num := 610, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 613, suffix := 0 }, tgt := { num := 613, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 306, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 307, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 603, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 604, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 605, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 606, suffix := 0 }, tgtAyat := 2, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 606, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 598, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 599, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 473, suffix := 0 }, tgtAyat := 4, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 415, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 417, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 600, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 601, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 407, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 441, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 243, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 332, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 258, suffix := 0 }, tgtAyat := 2, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 244, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 245, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 234, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 235, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 236, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 237, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 238, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 239, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 609, suffix := 0 }, tgtAyat := 1, tgtHuruf := 1 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 609, suffix := 0 }, tgtAyat := 2, tgtHuruf := 1 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 610, suffix := 0 }, tgtAyat := 1, tgtHuruf := 1 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 610, suffix := 0 }, tgtAyat := 2, tgtHuruf := 1 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 609, suffix := 0 }, tgtAyat := 1, tgtHuruf := 2 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 609, suffix := 0 }, tgtAyat := 2, tgtHuruf := 2 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 610, suffix := 0 }, tgtAyat := 1, tgtHuruf := 2 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 610, suffix := 0 }, tgtAyat := 2, tgtHuruf := 2 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 609, suffix := 0 }, tgtAyat := 1, tgtHuruf := 3 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 609, suffix := 0 }, tgtAyat := 2, tgtHuruf := 3 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 610, suffix := 0 }, tgtAyat := 1, tgtHuruf := 3 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 610, suffix := 0 }, tgtAyat := 2, tgtHuruf := 3 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 607, suffix := 0 }, tgtAyat := 2, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 607, suffix := 0 }, tgtAyat := 1, tgtHuruf := 1 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 607, suffix := 0 }, tgtAyat := 1, tgtHuruf := 2 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 607, suffix := 0 }, tgtAyat := 1, tgtHuruf := 3 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 608, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 457, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 398, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 374, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 375, suffix := 0 }, tgtAyat := 1, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 375, suffix := 0 }, tgtAyat := 2, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 375, suffix := 0 }, tgtAyat := 3, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 295, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 296, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 297, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 299, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 622, suffix := 0 }, tgtAyat := 1, tgtHuruf := 3 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 622, suffix := 0 }, tgtAyat := 1, tgtHuruf := 8 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 622, suffix := 0 }, tgtAyat := 1, tgtHuruf := 12 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 622, suffix := 0 }, tgtAyat := 1, tgtHuruf := 13 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 622, suffix := 0 }, tgtAyat := 1, tgtHuruf := 14 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 622, suffix := 0 }, tgtAyat := 1, tgtHuruf := 15 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 622, suffix := 0 }, tgtAyat := 1, tgtHuruf := 16 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 622, suffix := 0 }, tgtAyat := 1, tgtHuruf := 17 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 622, suffix := 0 }, tgtAyat := 1, tgtHuruf := 18 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 622, suffix := 0 }, tgtAyat := 1, tgtHuruf := 19 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 622, suffix := 0 }, tgtAyat := 1, tgtHuruf := 20 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 622, suffix := 0 }, tgtAyat := 1, tgtHuruf := 21 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 622, suffix := 0 }, tgtAyat := 1, tgtHuruf := 23 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 622, suffix := 0 }, tgtAyat := 1, tgtHuruf := 24 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 622, suffix := 0 }, tgtAyat := 1, tgtHuruf := 25 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 622, suffix := 0 }, tgtAyat := 1, tgtHuruf := 26 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 622, suffix := 0 }, tgtAyat := 1, tgtHuruf := 27 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 622, suffix := 0 }, tgtAyat := 1, tgtHuruf := 54 },
-  { src := { num := 622, suffix := 0 }, tgt := { num := 622, suffix := 0 }, tgtAyat := 1, tgtHuruf := 81 }
+noncomputable def provsPost2026 : List ProvisionMask :=
+  applyPatchSorted provs2023 patchOpsUU1_2026
+
+noncomputable def edges2023 : List Edge := [
+  ⟨128,64,1,0⟩,
+  ⟨128,128,1,0⟩,
+  ⟨6144,128,2,0⟩,
+  ⟨6208,128,2,0⟩,
+  ⟨192,192,2,0⟩,
+  ⟨192,192,4,0⟩,
+  ⟨192,192,3,0⟩,
+  ⟨576,256,0,0⟩,
+  ⟨512,512,1,0⟩,
+  ⟨512,512,1,0⟩,
+  ⟨512,512,1,0⟩,
+  ⟨512,512,1,0⟩,
+  ⟨576,512,0,0⟩,
+  ⟨2240,768,2,0⟩,
+  ⟨1024,960,1,0⟩,
+  ⟨1088,1088,1,0⟩,
+  ⟨1152,1088,1,0⟩,
+  ⟨1152,1152,1,0⟩,
+  ⟨1408,1280,0,0⟩,
+  ⟨15872,1280,0,4⟩,
+  ⟨23552,1280,0,2⟩,
+  ⟨23616,1280,0,2⟩,
+  ⟨1344,1344,1,0⟩,
+  ⟨1408,1344,0,0⟩,
+  ⟨23552,1344,1,0⟩,
+  ⟨23616,1344,1,0⟩,
+  ⟨1472,1472,1,0⟩,
+  ⟨1472,1472,1,0⟩,
+  ⟨1600,1600,1,0⟩,
+  ⟨1600,1600,2,0⟩,
+  ⟨1600,1600,1,0⟩,
+  ⟨26304,1600,0,0⟩,
+  ⟨26368,1600,0,0⟩,
+  ⟨1664,1664,1,0⟩,
+  ⟨1664,1664,2,0⟩,
+  ⟨26304,1664,0,0⟩,
+  ⟨26368,1664,0,0⟩,
+  ⟨1792,1792,1,0⟩,
+  ⟨1856,1856,1,0⟩,
+  ⟨26304,1920,0,0⟩,
+  ⟨26368,1920,0,0⟩,
+  ⟨16512,1984,0,0⟩,
+  ⟨16512,2048,0,0⟩,
+  ⟨6592,2432,0,0⟩,
+  ⟨6592,2496,0,0⟩,
+  ⟨2880,2880,1,0⟩,
+  ⟨3008,2944,0,0⟩,
+  ⟨3072,2944,0,0⟩,
+  ⟨3072,3008,0,0⟩,
+  ⟨3136,3072,0,0⟩,
+  ⟨4480,3264,0,0⟩,
+  ⟨4544,3264,0,0⟩,
+  ⟨4800,3264,0,0⟩,
+  ⟨6656,3264,0,0⟩,
+  ⟨3392,3392,1,0⟩,
+  ⟨4480,3456,0,0⟩,
+  ⟨4544,3456,0,0⟩,
+  ⟨4800,3456,0,0⟩,
+  ⟨6656,3456,0,0⟩,
+  ⟨3776,3712,0,0⟩,
+  ⟨3840,3840,1,0⟩,
+  ⟨3904,3904,1,0⟩,
+  ⟨3968,3968,1,0⟩,
+  ⟨4160,4096,0,1⟩,
+  ⟨4224,4096,0,2⟩,
+  ⟨4288,4096,0,3⟩,
+  ⟨4160,4160,1,0⟩,
+  ⟨4224,4224,1,0⟩,
+  ⟨4224,4224,1,0⟩,
+  ⟨5504,4224,1,1⟩,
+  ⟨5824,4224,1,2⟩,
+  ⟨6016,4224,1,4⟩,
+  ⟨16768,4224,1,4⟩,
+  ⟨24576,4224,1,3⟩,
+  ⟨24640,4224,1,3⟩,
+  ⟨24704,4224,1,3⟩,
+  ⟨24768,4224,1,3⟩,
+  ⟨24832,4224,1,4⟩,
+  ⟨30400,4224,1,3⟩,
+  ⟨31424,4224,1,3⟩,
+  ⟨38208,4224,1,6⟩,
+  ⟨4416,4416,1,0⟩,
+  ⟨4480,4480,1,0⟩,
+  ⟨4800,4480,0,0⟩,
+  ⟨4544,4544,1,0⟩,
+  ⟨4544,4544,1,0⟩,
+  ⟨4544,4544,2,3⟩,
+  ⟨4608,4608,1,0⟩,
+  ⟨4608,4608,3,0⟩,
+  ⟨4608,4608,1,0⟩,
+  ⟨4672,4608,3,0⟩,
+  ⟨4672,4672,1,2⟩,
+  ⟨4672,4672,1,0⟩,
+  ⟨4672,4672,3,0⟩,
+  ⟨4672,4672,4,0⟩,
+  ⟨4736,4736,1,0⟩,
+  ⟨4736,4736,2,0⟩,
+  ⟨4864,4800,0,0⟩,
+  ⟨4864,4864,2,0⟩,
+  ⟨4864,4864,2,0⟩,
+  ⟨5248,4864,2,0⟩,
+  ⟨5120,5120,1,0⟩,
+  ⟨5184,5184,1,0⟩,
+  ⟨5184,5184,1,0⟩,
+  ⟨5248,5184,3,0⟩,
+  ⟨5312,5184,3,0⟩,
+  ⟨6016,5184,0,0⟩,
+  ⟨5248,5248,1,0⟩,
+  ⟨5248,5248,3,0⟩,
+  ⟨5312,5248,3,0⟩,
+  ⟨5312,5312,1,0⟩,
+  ⟨6016,5312,0,0⟩,
+  ⟨5440,5440,1,0⟩,
+  ⟨5440,5440,5,0⟩,
+  ⟨5440,5440,6,0⟩,
+  ⟨5568,5504,0,1⟩,
+  ⟨5632,5504,0,4⟩,
+  ⟨5696,5504,0,7⟩,
+  ⟨14592,5504,0,6⟩,
+  ⟨15552,5504,0,6⟩,
+  ⟨16000,5504,0,6⟩,
+  ⟨16064,5504,0,6⟩,
+  ⟨19264,5504,0,6⟩,
+  ⟨23872,5504,0,1⟩,
+  ⟨24384,5504,0,1⟩,
+  ⟨25920,5504,0,4⟩,
+  ⟨27136,5504,0,6⟩,
+  ⟨27264,5504,0,6⟩,
+  ⟨27584,5504,0,4⟩,
+  ⟨27968,5504,0,1⟩,
+  ⟨28096,5504,0,6⟩,
+  ⟨28288,5504,0,1⟩,
+  ⟨28480,5504,0,1⟩,
+  ⟨29184,5504,0,1⟩,
+  ⟨29760,5504,0,1⟩,
+  ⟨30400,5504,0,6⟩,
+  ⟨30720,5504,0,1⟩,
+  ⟨31040,5504,0,1⟩,
+  ⟨31424,5504,0,0⟩,
+  ⟨31424,5504,0,6⟩,
+  ⟨37888,5504,0,1⟩,
+  ⟨5760,5760,1,2⟩,
+  ⟨5888,5824,0,0⟩,
+  ⟨5888,5888,1,0⟩,
+  ⟨5888,5888,2,0⟩,
+  ⟨5952,5952,1,0⟩,
+  ⟨6016,6016,1,0⟩,
+  ⟨6080,6080,1,0⟩,
+  ⟨6144,6144,1,0⟩,
+  ⟨6144,6144,1,0⟩,
+  ⟨6144,6144,3,0⟩,
+  ⟨6336,6336,1,0⟩,
+  ⟨6400,6400,1,0⟩,
+  ⟨6400,6400,1,0⟩,
+  ⟨6400,6400,4,0⟩,
+  ⟨6400,6400,1,0⟩,
+  ⟨9088,6464,0,0⟩,
+  ⟨6592,6592,1,0⟩,
+  ⟨6720,6720,1,0⟩,
+  ⟨6784,6784,1,3⟩,
+  ⟨7040,7040,2,0⟩,
+  ⟨7488,7168,0,0⟩,
+  ⟨7232,7232,1,4⟩,
+  ⟨7360,7296,0,1⟩,
+  ⟨7424,7296,0,2⟩,
+  ⟨7488,7424,0,0⟩,
+  ⟨7616,7552,0,1⟩,
+  ⟨7680,7552,0,2⟩,
+  ⟨7680,7680,1,8⟩,
+  ⟨7680,7680,1,1⟩,
+  ⟨8448,7744,0,0⟩,
+  ⟨7808,7808,1,0⟩,
+  ⟨7808,7808,1,0⟩,
+  ⟨7808,7808,3,0⟩,
+  ⟨8384,8000,0,0⟩,
+  ⟨8064,8064,1,0⟩,
+  ⟨8128,8128,1,0⟩,
+  ⟨8320,8128,0,0⟩,
+  ⟨8192,8192,1,0⟩,
+  ⟨8192,8192,1,0⟩,
+  ⟨8320,8256,0,0⟩,
+  ⟨8320,8320,1,3⟩,
+  ⟨8384,8320,0,0⟩,
+  ⟨8384,8384,1,0⟩,
+  ⟨8512,8448,1,4⟩,
+  ⟨8512,8448,1,4⟩,
+  ⟨8512,8512,1,0⟩,
+  ⟨8640,8576,0,0⟩,
+  ⟨8704,8704,1,0⟩,
+  ⟨9088,8704,0,0⟩,
+  ⟨9088,8704,1,5⟩,
+  ⟨8832,8832,1,0⟩,
+  ⟨12032,12032,1,0⟩,
+  ⟨12032,12032,1,0⟩,
+  ⟨12032,12032,3,0⟩,
+  ⟨12032,12032,3,0⟩,
+  ⟨12160,12160,1,0⟩,
+  ⟨12544,12224,0,0⟩,
+  ⟨16192,12224,0,0⟩,
+  ⟨16256,12224,0,0⟩,
+  ⟨12352,12352,1,0⟩,
+  ⟨12416,12416,1,0⟩,
+  ⟨12544,12416,0,0⟩,
+  ⟨16192,12416,0,0⟩,
+  ⟨12480,12480,1,2⟩,
+  ⟨13376,12608,0,0⟩,
+  ⟨13376,12608,0,0⟩,
+  ⟨16256,12672,0,0⟩,
+  ⟨12736,12736,1,0⟩,
+  ⟨16256,12800,0,0⟩,
+  ⟨13376,12928,0,0⟩,
+  ⟨13376,12928,0,0⟩,
+  ⟨16256,12928,0,0⟩,
+  ⟨12992,12992,1,0⟩,
+  ⟨13184,13120,0,0⟩,
+  ⟨13248,13120,0,0⟩,
+  ⟨13312,13120,0,0⟩,
+  ⟨13376,13120,0,0⟩,
+  ⟨13376,13120,0,0⟩,
+  ⟨16192,13120,0,0⟩,
+  ⟨16256,13120,0,0⟩,
+  ⟨13376,13184,0,0⟩,
+  ⟨13376,13184,0,0⟩,
+  ⟨16256,13184,0,0⟩,
+  ⟨13376,13312,0,0⟩,
+  ⟨13376,13312,0,0⟩,
+  ⟨16192,13312,0,0⟩,
+  ⟨16256,13312,0,0⟩,
+  ⟨13760,13440,0,0⟩,
+  ⟨13824,13440,0,0⟩,
+  ⟨16256,13504,0,0⟩,
+  ⟨13568,13568,1,0⟩,
+  ⟨13568,13568,1,0⟩,
+  ⟨13824,13568,0,0⟩,
+  ⟨16192,13568,0,0⟩,
+  ⟨13760,13696,0,0⟩,
+  ⟨16256,13888,0,0⟩,
+  ⟨13952,13952,1,0⟩,
+  ⟨14080,13952,0,0⟩,
+  ⟨14080,14016,0,0⟩,
+  ⟨14080,14080,1,0⟩,
+  ⟨14272,14144,0,0⟩,
+  ⟨14272,14208,0,0⟩,
+  ⟨14656,14464,0,0⟩,
+  ⟨14720,14464,0,0⟩,
+  ⟨14592,14592,1,0⟩,
+  ⟨14656,14592,0,0⟩,
+  ⟨14720,14592,0,0⟩,
+  ⟨14656,14656,1,0⟩,
+  ⟨39808,14976,0,0⟩,
+  ⟨39808,15040,0,0⟩,
+  ⟨39808,15104,0,0⟩,
+  ⟨39808,15168,0,0⟩,
+  ⟨39808,15232,0,0⟩,
+  ⟨39808,15296,0,0⟩,
+  ⟨15360,15360,1,0⟩,
+  ⟨15360,15360,1,0⟩,
+  ⟨15360,15360,3,0⟩,
+  ⟨15424,15424,1,0⟩,
+  ⟨15424,15424,1,0⟩,
+  ⟨15424,15424,3,0⟩,
+  ⟨15552,15552,1,0⟩,
+  ⟨39808,15552,0,0⟩,
+  ⟨39808,15616,0,0⟩,
+  ⟨39808,15680,0,0⟩,
+  ⟨15872,15872,1,0⟩,
+  ⟨15872,15872,1,0⟩,
+  ⟨16000,16000,1,0⟩,
+  ⟨16064,16064,1,0⟩,
+  ⟨16128,16128,1,0⟩,
+  ⟨16320,16192,0,0⟩,
+  ⟨16256,16256,1,0⟩,
+  ⟨16256,16256,1,0⟩,
+  ⟨16320,16256,0,0⟩,
+  ⟨16448,16448,1,0⟩,
+  ⟨16448,16448,1,0⟩,
+  ⟨16448,16448,1,0⟩,
+  ⟨16512,16512,1,0⟩,
+  ⟨16512,16512,1,0⟩,
+  ⟨39808,16512,2,0⟩,
+  ⟨16640,16640,1,0⟩,
+  ⟨16640,16640,1,0⟩,
+  ⟨16640,16640,1,0⟩,
+  ⟨16704,16704,1,0⟩,
+  ⟨16768,16768,1,0⟩,
+  ⟨16768,16768,1,0⟩,
+  ⟨16768,16768,1,0⟩,
+  ⟨16768,16768,1,0⟩,
+  ⟨17536,17536,1,0⟩,
+  ⟨17792,17792,1,0⟩,
+  ⟨17792,17792,2,0⟩,
+  ⟨17792,17792,2,0⟩,
+  ⟨17920,17920,1,2⟩,
+  ⟨17920,17920,1,0⟩,
+  ⟨18048,18048,1,0⟩,
+  ⟨18048,18048,1,0⟩,
+  ⟨18496,18496,1,0⟩,
+  ⟨18496,18496,2,0⟩,
+  ⟨23488,18496,0,0⟩,
+  ⟨18624,18624,1,0⟩,
+  ⟨18688,18688,1,0⟩,
+  ⟨18752,18752,1,0⟩,
+  ⟨18752,18752,1,0⟩,
+  ⟨18752,18752,1,0⟩,
+  ⟨18880,18880,1,1⟩,
+  ⟨18880,18880,1,1⟩,
+  ⟨39808,18880,0,0⟩,
+  ⟨39808,18944,0,0⟩,
+  ⟨39808,19008,0,0⟩,
+  ⟨39808,19136,0,0⟩,
+  ⟨19264,19200,0,0⟩,
+  ⟨19264,19264,1,0⟩,
+  ⟨39808,19584,0,0⟩,
+  ⟨19648,19648,1,0⟩,
+  ⟨39808,19648,0,0⟩,
+  ⟨16192,19712,0,0⟩,
+  ⟨19712,19712,1,0⟩,
+  ⟨19712,19712,1,0⟩,
+  ⟨19776,19712,0,0⟩,
+  ⟨16192,19840,0,0⟩,
+  ⟨20672,20672,1,0⟩,
+  ⟨20672,20672,1,0⟩,
+  ⟨20736,20736,1,0⟩,
+  ⟨20736,20736,1,0⟩,
+  ⟨39808,21248,0,0⟩,
+  ⟨21568,21568,1,0⟩,
+  ⟨21568,21568,1,0⟩,
+  ⟨21760,21760,1,0⟩,
+  ⟨21888,21888,1,0⟩,
+  ⟨21888,21888,1,0⟩,
+  ⟨21952,21952,1,0⟩,
+  ⟨21952,21952,1,0⟩,
+  ⟨39808,22080,0,1⟩,
+  ⟨39808,22080,0,2⟩,
+  ⟨22144,22144,1,0⟩,
+  ⟨22336,22208,0,0⟩,
+  ⟨22400,22208,0,0⟩,
+  ⟨22336,22272,0,0⟩,
+  ⟨22912,22912,1,0⟩,
+  ⟨22976,22976,1,2⟩,
+  ⟨23296,23296,1,0⟩,
+  ⟨23296,23296,2,0⟩,
+  ⟨23488,23296,0,0⟩,
+  ⟨23488,23424,0,0⟩,
+  ⟨23808,23808,1,0⟩,
+  ⟨23872,23872,1,0⟩,
+  ⟨23872,23872,1,0⟩,
+  ⟨24000,23936,0,0⟩,
+  ⟨24000,23936,0,0⟩,
+  ⟨24000,23936,0,0⟩,
+  ⟨24384,23936,0,0⟩,
+  ⟨39808,23936,0,0⟩,
+  ⟨24192,24000,0,0⟩,
+  ⟨39808,24000,0,2⟩,
+  ⟨39808,24000,0,1⟩,
+  ⟨39808,24000,0,2⟩,
+  ⟨24192,24128,0,0⟩,
+  ⟨24384,24128,0,0⟩,
+  ⟨24384,24384,1,0⟩,
+  ⟨24896,24448,0,0⟩,
+  ⟨24960,24448,0,0⟩,
+  ⟨24576,24576,1,0⟩,
+  ⟨24832,24576,0,0⟩,
+  ⟨24896,24576,0,0⟩,
+  ⟨24640,24640,1,0⟩,
+  ⟨24832,24640,0,0⟩,
+  ⟨24896,24640,0,0⟩,
+  ⟨24704,24704,1,0⟩,
+  ⟨24768,24768,1,0⟩,
+  ⟨24832,24832,1,0⟩,
+  ⟨24832,24832,1,0⟩,
+  ⟨24896,24832,0,0⟩,
+  ⟨24960,24960,1,0⟩,
+  ⟨25088,25088,1,0⟩,
+  ⟨25088,25088,1,0⟩,
+  ⟨25152,25088,1,0⟩,
+  ⟨25152,25152,1,0⟩,
+  ⟨25280,25280,1,0⟩,
+  ⟨25280,25280,1,0⟩,
+  ⟨25472,25472,1,0⟩,
+  ⟨39808,25472,1,0⟩,
+  ⟨25728,25728,1,1⟩,
+  ⟨25920,25792,0,0⟩,
+  ⟨26048,26048,1,0⟩,
+  ⟨39808,26048,0,0⟩,
+  ⟨26240,26112,0,0⟩,
+  ⟨26240,26176,0,0⟩,
+  ⟨26240,26240,1,0⟩,
+  ⟨26304,26304,1,0⟩,
+  ⟨26304,26304,2,0⟩,
+  ⟨26368,26368,1,0⟩,
+  ⟨26368,26368,2,0⟩,
+  ⟨26624,26496,0,0⟩,
+  ⟨26624,26496,0,0⟩,
+  ⟨27072,26496,0,0⟩,
+  ⟨26624,26560,0,0⟩,
+  ⟨26624,26560,0,0⟩,
+  ⟨26816,26816,1,0⟩,
+  ⟨26944,26816,0,0⟩,
+  ⟨26944,26880,0,0⟩,
+  ⟨27008,27008,1,0⟩,
+  ⟨27072,27008,0,0⟩,
+  ⟨27136,27136,1,0⟩,
+  ⟨27136,27136,1,0⟩,
+  ⟨27200,27200,1,0⟩,
+  ⟨27264,27264,1,0⟩,
+  ⟨27392,27392,1,0⟩,
+  ⟨27392,27392,1,0⟩,
+  ⟨27584,27392,0,0⟩,
+  ⟨27456,27456,1,0⟩,
+  ⟨27456,27456,1,0⟩,
+  ⟨27456,27456,1,0⟩,
+  ⟨27520,27456,1,0⟩,
+  ⟨27584,27456,0,0⟩,
+  ⟨27712,27712,1,0⟩,
+  ⟨27712,27712,1,0⟩,
+  ⟨27776,27712,0,0⟩,
+  ⟨28160,27712,0,0⟩,
+  ⟨28224,27712,0,0⟩,
+  ⟨28224,27712,0,0⟩,
+  ⟨27776,27776,1,0⟩,
+  ⟨27776,27776,2,0⟩,
+  ⟨27840,27776,0,0⟩,
+  ⟨28160,27776,0,0⟩,
+  ⟨28224,27776,0,0⟩,
+  ⟨28288,27776,0,0⟩,
+  ⟨28160,27904,0,0⟩,
+  ⟨28224,27904,0,0⟩,
+  ⟨28288,27904,0,0⟩,
+  ⟨27968,27968,1,0⟩,
+  ⟨28160,28032,0,0⟩,
+  ⟨28096,28096,1,0⟩,
+  ⟨28096,28096,1,0⟩,
+  ⟨28224,28096,0,0⟩,
+  ⟨28288,28096,0,0⟩,
+  ⟨39808,28224,0,0⟩,
+  ⟨28352,28352,1,0⟩,
+  ⟨28480,28352,0,0⟩,
+  ⟨28416,28416,1,0⟩,
+  ⟨28480,28416,0,0⟩,
+  ⟨28544,28544,1,0⟩,
+  ⟨28544,28544,1,0⟩,
+  ⟨28544,28544,1,0⟩,
+  ⟨29184,28544,0,0⟩,
+  ⟨28608,28608,1,0⟩,
+  ⟨28608,28608,1,0⟩,
+  ⟨28672,28672,1,2⟩,
+  ⟨28736,28736,1,0⟩,
+  ⟨8768,28800,0,0⟩,
+  ⟨29184,28800,0,0⟩,
+  ⟨8768,28864,0,0⟩,
+  ⟨8768,28928,0,0⟩,
+  ⟨28928,28928,1,0⟩,
+  ⟨28992,28992,1,0⟩,
+  ⟨29056,29056,1,0⟩,
+  ⟨29056,29056,2,0⟩,
+  ⟨29120,29120,1,0⟩,
+  ⟨29184,29120,0,0⟩,
+  ⟨39808,29248,0,0⟩,
+  ⟨29312,29312,1,0⟩,
+  ⟨29440,29312,1,0⟩,
+  ⟨29440,29376,0,0⟩,
+  ⟨29440,29440,1,0⟩,
+  ⟨29632,29632,1,0⟩,
+  ⟨29760,29632,2,0⟩,
+  ⟨39808,29632,0,0⟩,
+  ⟨29696,29696,1,1⟩,
+  ⟨29696,29696,1,2⟩,
+  ⟨29760,29696,0,0⟩,
+  ⟨39808,29696,0,0⟩,
+  ⟨29760,29760,1,0⟩,
+  ⟨39808,29760,0,0⟩,
+  ⟨29824,29824,1,0⟩,
+  ⟨29824,29824,1,0⟩,
+  ⟨29824,29824,1,0⟩,
+  ⟨29824,29824,1,0⟩,
+  ⟨30080,29824,0,0⟩,
+  ⟨29888,29888,1,0⟩,
+  ⟨29888,29888,1,0⟩,
+  ⟨30144,29888,0,0⟩,
+  ⟨29952,29952,1,0⟩,
+  ⟨30016,30016,1,0⟩,
+  ⟨30080,30016,0,0⟩,
+  ⟨30144,30080,0,0⟩,
+  ⟨30144,30144,1,0⟩,
+  ⟨30144,30144,1,0⟩,
+  ⟨30272,30272,1,0⟩,
+  ⟨30272,30272,1,0⟩,
+  ⟨30272,30272,1,0⟩,
+  ⟨30272,30272,4,0⟩,
+  ⟨30272,30272,1,0⟩,
+  ⟨30272,30272,1,0⟩,
+  ⟨30272,30272,1,0⟩,
+  ⟨30272,30272,1,0⟩,
+  ⟨30272,30272,1,0⟩,
+  ⟨30272,30272,4,0⟩,
+  ⟨30272,30272,4,0⟩,
+  ⟨30272,30272,1,0⟩,
+  ⟨30272,30272,1,0⟩,
+  ⟨30400,30336,0,0⟩,
+  ⟨30400,30400,1,0⟩,
+  ⟨30592,30464,0,0⟩,
+  ⟨30720,30464,0,0⟩,
+  ⟨30784,30464,0,0⟩,
+  ⟨30528,30528,1,5⟩,
+  ⟨30528,30528,1,6⟩,
+  ⟨30592,30528,1,6⟩,
+  ⟨30656,30656,1,0⟩,
+  ⟨30656,30656,1,0⟩,
+  ⟨30656,30656,1,0⟩,
+  ⟨30656,30656,2,1⟩,
+  ⟨30720,30656,0,0⟩,
+  ⟨30784,30656,0,0⟩,
+  ⟨30848,30656,2,0⟩,
+  ⟨30784,30784,1,0⟩,
+  ⟨30976,30784,0,0⟩,
+  ⟨31360,30784,0,0⟩,
+  ⟨32640,30784,0,0⟩,
+  ⟨33280,30784,0,0⟩,
+  ⟨33664,30784,0,0⟩,
+  ⟨30848,30848,1,0⟩,
+  ⟨30976,30848,0,0⟩,
+  ⟨31040,30848,0,0⟩,
+  ⟨30912,30912,1,0⟩,
+  ⟨30976,30912,0,0⟩,
+  ⟨31040,30912,0,0⟩,
+  ⟨31168,31104,0,0⟩,
+  ⟨31232,31104,0,0⟩,
+  ⟨31296,31104,0,0⟩,
+  ⟨31360,31104,0,0⟩,
+  ⟨31424,31104,0,0⟩,
+  ⟨31424,31232,0,0⟩,
+  ⟨31360,31296,0,0⟩,
+  ⟨31424,31296,0,0⟩,
+  ⟨31424,31424,1,0⟩,
+  ⟨31616,31488,0,0⟩,
+  ⟨32640,31488,0,0⟩,
+  ⟨31616,31552,0,0⟩,
+  ⟨32192,32192,1,0⟩,
+  ⟨32192,32192,1,0⟩,
+  ⟨32640,32576,0,0⟩,
+  ⟨32640,32576,0,2⟩,
+  ⟨32768,32704,0,3⟩,
+  ⟨32832,32704,0,0⟩,
+  ⟨32832,32768,0,0⟩,
+  ⟨33088,32768,0,0⟩,
+  ⟨33152,33024,0,0⟩,
+  ⟨33280,33280,1,0⟩,
+  ⟨33344,33344,1,0⟩,
+  ⟨33664,33344,0,0⟩,
+  ⟨33664,33600,0,0⟩,
+  ⟨33792,33792,1,0⟩,
+  ⟨33984,33984,1,0⟩,
+  ⟨34048,34048,1,0⟩,
+  ⟨34432,34368,0,0⟩,
+  ⟨34496,34496,1,0⟩,
+  ⟨34816,34688,0,0⟩,
+  ⟨34880,34688,0,0⟩,
+  ⟨34880,34688,0,0⟩,
+  ⟨34944,34688,0,0⟩,
+  ⟨35776,34688,0,0⟩,
+  ⟨35840,34688,0,0⟩,
+  ⟨34752,34752,1,0⟩,
+  ⟨34816,34752,0,0⟩,
+  ⟨34880,34752,0,0⟩,
+  ⟨34880,34752,0,0⟩,
+  ⟨34944,34752,0,0⟩,
+  ⟨35776,34752,0,0⟩,
+  ⟨35840,34752,0,0⟩,
+  ⟨34944,34944,1,0⟩,
+  ⟨35648,35008,0,0⟩,
+  ⟨35392,35392,1,0⟩,
+  ⟨35456,35392,1,0⟩,
+  ⟨35648,35392,0,0⟩,
+  ⟨35456,35456,1,0⟩,
+  ⟨35584,35584,1,3⟩,
+  ⟨35648,35584,0,0⟩,
+  ⟨35968,35968,1,0⟩,
+  ⟨36416,36416,1,0⟩,
+  ⟨36736,36736,1,0⟩,
+  ⟨36800,36800,1,0⟩,
+  ⟨36800,36800,1,0⟩,
+  ⟨36864,36864,1,0⟩,
+  ⟨36864,36864,1,0⟩,
+  ⟨36928,36928,1,0⟩,
+  ⟨36928,36928,1,0⟩,
+  ⟨36928,36928,1,0⟩,
+  ⟨36992,36992,1,0⟩,
+  ⟨36992,36992,1,0⟩,
+  ⟨36992,36992,1,0⟩,
+  ⟨37056,37056,1,0⟩,
+  ⟨37120,37056,0,0⟩,
+  ⟨37120,37120,1,0⟩,
+  ⟨37376,37376,1,0⟩,
+  ⟨37376,37376,1,0⟩,
+  ⟨37632,37504,0,0⟩,
+  ⟨37632,37568,0,0⟩,
+  ⟨37632,37632,1,0⟩,
+  ⟨37696,37696,1,0⟩,
+  ⟨37696,37696,1,0⟩,
+  ⟨37760,37760,1,0⟩,
+  ⟨37760,37760,1,0⟩,
+  ⟨37952,37824,0,0⟩,
+  ⟨37888,37888,1,0⟩,
+  ⟨38144,38016,0,0⟩,
+  ⟨38144,38080,0,0⟩,
+  ⟨38208,38208,1,0⟩,
+  ⟨39808,38272,0,0⟩,
+  ⟨39808,38336,0,0⟩,
+  ⟨39808,38400,0,0⟩,
+  ⟨39808,38464,0,0⟩,
+  ⟨39808,38592,0,0⟩,
+  ⟨39808,38656,0,0⟩,
+  ⟨38720,38720,1,0⟩,
+  ⟨39808,38720,0,0⟩,
+  ⟨38784,38784,1,0⟩,
+  ⟨39808,38784,2,0⟩,
+  ⟨39808,38784,1,0⟩,
+  ⟨38848,38848,1,0⟩,
+  ⟨38848,38848,1,0⟩,
+  ⟨39808,38848,2,0⟩,
+  ⟨39808,38848,1,1⟩,
+  ⟨39808,38848,1,2⟩,
+  ⟨39808,38848,1,3⟩,
+  ⟨39808,38912,0,0⟩,
+  ⟨38976,38976,1,0⟩,
+  ⟨39808,38976,1,1⟩,
+  ⟨39808,38976,2,1⟩,
+  ⟨39808,38976,1,2⟩,
+  ⟨39808,38976,2,2⟩,
+  ⟨39808,38976,1,3⟩,
+  ⟨39808,38976,2,3⟩,
+  ⟨39040,39040,1,0⟩,
+  ⟨39808,39040,1,1⟩,
+  ⟨39808,39040,2,1⟩,
+  ⟨39808,39040,1,2⟩,
+  ⟨39808,39040,2,2⟩,
+  ⟨39808,39040,1,3⟩,
+  ⟨39808,39040,2,3⟩,
+  ⟨39232,39232,1,0⟩,
+  ⟨39360,39360,1,0⟩,
+  ⟨39808,39808,1,3⟩,
+  ⟨39808,39808,1,8⟩,
+  ⟨39808,39808,1,12⟩,
+  ⟨39808,39808,1,13⟩,
+  ⟨39808,39808,1,14⟩,
+  ⟨39808,39808,1,15⟩,
+  ⟨39808,39808,1,16⟩,
+  ⟨39808,39808,1,17⟩,
+  ⟨39808,39808,1,18⟩,
+  ⟨39808,39808,1,19⟩,
+  ⟨39808,39808,1,20⟩,
+  ⟨39808,39808,1,21⟩,
+  ⟨39808,39808,1,22⟩,
+  ⟨39808,39808,1,23⟩,
+  ⟨39808,39808,1,24⟩,
+  ⟨39808,39808,1,25⟩,
+  ⟨39808,39808,1,26⟩,
+  ⟨39808,39808,1,27⟩,
+  ⟨39808,39808,1,54⟩,
+  ⟨39808,39808,1,81⟩
 ]
 
-def mkStruckKeysAug2026 : List PasalKey := [{ num := 240, suffix := 0 }, { num := 241, suffix := 0 }]
-def mkPartialKeysAug2026 : List PasalKey := [{ num := 237, suffix := 0 }]
-def mkConditionalKeysAug2026 : List PasalKey := [{ num := 220, suffix := 0 }]
+noncomputable def edgesPost2026 : List Edge := [
+  ⟨128,64,1,0⟩,
+  ⟨128,128,1,0⟩,
+  ⟨6144,128,2,0⟩,
+  ⟨6208,128,2,0⟩,
+  ⟨192,192,2,0⟩,
+  ⟨192,192,4,0⟩,
+  ⟨192,192,3,0⟩,
+  ⟨576,256,0,0⟩,
+  ⟨512,512,1,0⟩,
+  ⟨512,512,1,0⟩,
+  ⟨512,512,1,0⟩,
+  ⟨576,512,0,0⟩,
+  ⟨2240,768,2,0⟩,
+  ⟨1024,960,1,0⟩,
+  ⟨1088,1088,1,0⟩,
+  ⟨1152,1088,1,0⟩,
+  ⟨1152,1152,1,0⟩,
+  ⟨1408,1280,0,0⟩,
+  ⟨15872,1280,0,4⟩,
+  ⟨23552,1280,0,2⟩,
+  ⟨23616,1280,0,2⟩,
+  ⟨1344,1344,1,0⟩,
+  ⟨1408,1344,0,0⟩,
+  ⟨23552,1344,1,0⟩,
+  ⟨23616,1344,1,0⟩,
+  ⟨1472,1472,1,0⟩,
+  ⟨1472,1472,1,0⟩,
+  ⟨1600,1600,1,0⟩,
+  ⟨1600,1600,2,0⟩,
+  ⟨1600,1600,1,0⟩,
+  ⟨26304,1600,0,0⟩,
+  ⟨26368,1600,0,0⟩,
+  ⟨1664,1664,1,0⟩,
+  ⟨1664,1664,2,0⟩,
+  ⟨26304,1664,0,0⟩,
+  ⟨26368,1664,0,0⟩,
+  ⟨1792,1792,1,0⟩,
+  ⟨1856,1856,1,0⟩,
+  ⟨26304,1920,0,0⟩,
+  ⟨26368,1920,0,0⟩,
+  ⟨16512,1984,0,0⟩,
+  ⟨16512,2048,0,0⟩,
+  ⟨6592,2432,0,0⟩,
+  ⟨6592,2496,0,0⟩,
+  ⟨2880,2880,1,0⟩,
+  ⟨3008,2944,0,0⟩,
+  ⟨3072,2944,0,0⟩,
+  ⟨3072,3008,0,0⟩,
+  ⟨3136,3072,0,0⟩,
+  ⟨3136,3136,1,0⟩,
+  ⟨4480,3264,0,0⟩,
+  ⟨4544,3264,0,0⟩,
+  ⟨4800,3264,0,0⟩,
+  ⟨6656,3264,0,0⟩,
+  ⟨3392,3392,1,0⟩,
+  ⟨4480,3456,0,0⟩,
+  ⟨4544,3456,0,0⟩,
+  ⟨4800,3456,0,0⟩,
+  ⟨6656,3456,0,0⟩,
+  ⟨3776,3712,0,0⟩,
+  ⟨3840,3840,1,0⟩,
+  ⟨3904,3904,1,0⟩,
+  ⟨3968,3968,1,0⟩,
+  ⟨4160,4096,0,1⟩,
+  ⟨4224,4096,0,2⟩,
+  ⟨4288,4096,0,3⟩,
+  ⟨4160,4160,1,0⟩,
+  ⟨4224,4224,1,0⟩,
+  ⟨4224,4224,1,0⟩,
+  ⟨4224,4224,1,6⟩,
+  ⟨5504,4224,1,1⟩,
+  ⟨5824,4224,1,2⟩,
+  ⟨6016,4224,1,4⟩,
+  ⟨16768,4224,1,4⟩,
+  ⟨24576,4224,1,3⟩,
+  ⟨24640,4224,1,3⟩,
+  ⟨24704,4224,1,3⟩,
+  ⟨24768,4224,1,3⟩,
+  ⟨24832,4224,1,4⟩,
+  ⟨30400,4224,1,3⟩,
+  ⟨31424,4224,1,3⟩,
+  ⟨38208,4224,1,6⟩,
+  ⟨4416,4416,1,0⟩,
+  ⟨4480,4480,1,0⟩,
+  ⟨4800,4480,0,0⟩,
+  ⟨4544,4544,1,0⟩,
+  ⟨4544,4544,1,0⟩,
+  ⟨4544,4544,2,3⟩,
+  ⟨4608,4608,1,0⟩,
+  ⟨4608,4608,3,0⟩,
+  ⟨4608,4608,1,0⟩,
+  ⟨4672,4608,3,0⟩,
+  ⟨4672,4672,1,2⟩,
+  ⟨4672,4672,1,0⟩,
+  ⟨4672,4672,3,0⟩,
+  ⟨4672,4672,4,0⟩,
+  ⟨4736,4736,1,0⟩,
+  ⟨4736,4736,2,0⟩,
+  ⟨4864,4800,0,0⟩,
+  ⟨4864,4864,2,0⟩,
+  ⟨4864,4864,2,0⟩,
+  ⟨4864,4864,4,0⟩,
+  ⟨5120,5120,1,0⟩,
+  ⟨5184,5184,1,0⟩,
+  ⟨5184,5184,1,0⟩,
+  ⟨5248,5184,3,0⟩,
+  ⟨6016,5184,0,0⟩,
+  ⟨5248,5248,1,0⟩,
+  ⟨5248,5248,2,0⟩,
+  ⟨5312,5248,3,0⟩,
+  ⟨6016,5312,0,0⟩,
+  ⟨5440,5440,1,0⟩,
+  ⟨5440,5440,5,0⟩,
+  ⟨5440,5440,6,0⟩,
+  ⟨5568,5504,0,1⟩,
+  ⟨5632,5504,0,4⟩,
+  ⟨5696,5504,0,7⟩,
+  ⟨14592,5504,0,6⟩,
+  ⟨15552,5504,0,6⟩,
+  ⟨16000,5504,0,6⟩,
+  ⟨16064,5504,0,6⟩,
+  ⟨19264,5504,0,6⟩,
+  ⟨23872,5504,0,1⟩,
+  ⟨24384,5504,0,1⟩,
+  ⟨25920,5504,0,4⟩,
+  ⟨27136,5504,0,6⟩,
+  ⟨27264,5504,0,6⟩,
+  ⟨27584,5504,0,4⟩,
+  ⟨27968,5504,0,1⟩,
+  ⟨28096,5504,0,6⟩,
+  ⟨28288,5504,0,1⟩,
+  ⟨28480,5504,0,1⟩,
+  ⟨29184,5504,0,1⟩,
+  ⟨29760,5504,0,1⟩,
+  ⟨30400,5504,0,6⟩,
+  ⟨30720,5504,0,1⟩,
+  ⟨31040,5504,0,1⟩,
+  ⟨31424,5504,0,0⟩,
+  ⟨31424,5504,0,6⟩,
+  ⟨37888,5504,0,1⟩,
+  ⟨5760,5760,1,2⟩,
+  ⟨5888,5824,0,0⟩,
+  ⟨5888,5888,1,0⟩,
+  ⟨5888,5888,2,0⟩,
+  ⟨7680,5888,1,0⟩,
+  ⟨5952,5952,1,0⟩,
+  ⟨7680,5952,0,0⟩,
+  ⟨6016,6016,1,0⟩,
+  ⟨6080,6080,1,0⟩,
+  ⟨6144,6144,1,0⟩,
+  ⟨6144,6144,1,0⟩,
+  ⟨6144,6144,3,0⟩,
+  ⟨6336,6336,1,0⟩,
+  ⟨6400,6336,0,0⟩,
+  ⟨6400,6400,1,0⟩,
+  ⟨6400,6400,1,0⟩,
+  ⟨9088,6464,0,0⟩,
+  ⟨6592,6592,1,0⟩,
+  ⟨6592,6592,2,0⟩,
+  ⟨6592,6592,3,0⟩,
+  ⟨6592,6592,1,0⟩,
+  ⟨6720,6720,1,0⟩,
+  ⟨6784,6784,1,3⟩,
+  ⟨7040,7040,2,0⟩,
+  ⟨7488,7168,0,0⟩,
+  ⟨7232,7232,1,4⟩,
+  ⟨7360,7296,0,1⟩,
+  ⟨7424,7296,0,2⟩,
+  ⟨7488,7424,0,0⟩,
+  ⟨7616,7552,0,1⟩,
+  ⟨7680,7552,0,2⟩,
+  ⟨7680,7680,1,8⟩,
+  ⟨7680,7680,1,1⟩,
+  ⟨7680,7680,1,6⟩,
+  ⟨7680,7680,1,7⟩,
+  ⟨7680,7680,1,4⟩,
+  ⟨7680,7680,1,4⟩,
+  ⟨7680,7680,7,0⟩,
+  ⟨38208,7680,1,4⟩,
+  ⟨8704,7744,0,0⟩,
+  ⟨7808,7808,1,0⟩,
+  ⟨7808,7808,1,0⟩,
+  ⟨7808,7808,3,0⟩,
+  ⟨8384,8000,0,0⟩,
+  ⟨8064,8064,1,0⟩,
+  ⟨8128,8128,1,0⟩,
+  ⟨8320,8128,0,0⟩,
+  ⟨8192,8192,1,0⟩,
+  ⟨8192,8192,1,0⟩,
+  ⟨8320,8256,0,0⟩,
+  ⟨8320,8320,1,3⟩,
+  ⟨8384,8320,0,0⟩,
+  ⟨8384,8384,1,0⟩,
+  ⟨8512,8448,1,4⟩,
+  ⟨8512,8448,1,4⟩,
+  ⟨8704,8448,1,0⟩,
+  ⟨8512,8512,1,0⟩,
+  ⟨8640,8576,0,0⟩,
+  ⟨8704,8704,1,0⟩,
+  ⟨9088,8704,0,0⟩,
+  ⟨9088,8704,1,5⟩,
+  ⟨8832,8832,1,0⟩,
+  ⟨12032,12032,1,0⟩,
+  ⟨12032,12032,1,0⟩,
+  ⟨12032,12032,3,0⟩,
+  ⟨12032,12032,3,0⟩,
+  ⟨12160,12160,1,0⟩,
+  ⟨12544,12224,0,0⟩,
+  ⟨16192,12224,0,0⟩,
+  ⟨16256,12224,0,0⟩,
+  ⟨12352,12352,1,0⟩,
+  ⟨12544,12352,0,0⟩,
+  ⟨12416,12416,1,0⟩,
+  ⟨12544,12416,0,0⟩,
+  ⟨16192,12416,0,0⟩,
+  ⟨12480,12480,1,2⟩,
+  ⟨13376,12608,0,0⟩,
+  ⟨13376,12608,0,0⟩,
+  ⟨16256,12672,0,0⟩,
+  ⟨12736,12736,1,0⟩,
+  ⟨16256,12800,0,0⟩,
+  ⟨13376,12928,0,0⟩,
+  ⟨13376,12928,0,0⟩,
+  ⟨16256,12928,0,0⟩,
+  ⟨12992,12992,1,0⟩,
+  ⟨13184,13120,0,0⟩,
+  ⟨13248,13120,0,0⟩,
+  ⟨13312,13120,0,0⟩,
+  ⟨13376,13120,0,0⟩,
+  ⟨13376,13120,0,0⟩,
+  ⟨16192,13120,0,0⟩,
+  ⟨16256,13120,0,0⟩,
+  ⟨13376,13184,0,0⟩,
+  ⟨13376,13184,0,0⟩,
+  ⟨16256,13184,0,0⟩,
+  ⟨13376,13312,0,0⟩,
+  ⟨13376,13312,0,0⟩,
+  ⟨16192,13312,0,0⟩,
+  ⟨16256,13312,0,0⟩,
+  ⟨13760,13440,0,0⟩,
+  ⟨13824,13440,0,0⟩,
+  ⟨16256,13504,0,0⟩,
+  ⟨13568,13568,1,0⟩,
+  ⟨13568,13568,1,0⟩,
+  ⟨13824,13568,0,0⟩,
+  ⟨16192,13568,0,0⟩,
+  ⟨13760,13696,0,0⟩,
+  ⟨16256,13888,0,0⟩,
+  ⟨13952,13952,1,0⟩,
+  ⟨14080,13952,0,0⟩,
+  ⟨14080,14016,0,0⟩,
+  ⟨14080,14080,1,0⟩,
+  ⟨14272,14144,0,0⟩,
+  ⟨14272,14208,0,0⟩,
+  ⟨14656,14464,0,0⟩,
+  ⟨14720,14464,0,0⟩,
+  ⟨14592,14592,1,0⟩,
+  ⟨14656,14592,0,0⟩,
+  ⟨14720,14592,0,0⟩,
+  ⟨14656,14656,1,0⟩,
+  ⟨39808,14976,0,0⟩,
+  ⟨39808,15040,0,0⟩,
+  ⟨39808,15104,0,0⟩,
+  ⟨39808,15168,0,0⟩,
+  ⟨39808,15232,0,0⟩,
+  ⟨39808,15296,0,0⟩,
+  ⟨15360,15360,1,0⟩,
+  ⟨15360,15360,1,0⟩,
+  ⟨15360,15360,3,0⟩,
+  ⟨15424,15424,1,0⟩,
+  ⟨15424,15424,1,0⟩,
+  ⟨15424,15424,3,0⟩,
+  ⟨15552,15552,1,0⟩,
+  ⟨39808,15552,0,0⟩,
+  ⟨39808,15616,0,0⟩,
+  ⟨39808,15680,0,0⟩,
+  ⟨15872,15872,1,0⟩,
+  ⟨15872,15872,1,0⟩,
+  ⟨16000,16000,1,0⟩,
+  ⟨16064,16064,1,0⟩,
+  ⟨16064,16064,1,0⟩,
+  ⟨16128,16128,1,0⟩,
+  ⟨16320,16192,0,0⟩,
+  ⟨16256,16256,1,0⟩,
+  ⟨16256,16256,1,0⟩,
+  ⟨16320,16256,0,0⟩,
+  ⟨16448,16448,1,0⟩,
+  ⟨16448,16448,1,0⟩,
+  ⟨16448,16448,1,0⟩,
+  ⟨16512,16512,1,0⟩,
+  ⟨16512,16512,1,0⟩,
+  ⟨39808,16512,2,0⟩,
+  ⟨16640,16640,1,0⟩,
+  ⟨16640,16640,1,0⟩,
+  ⟨16640,16640,1,0⟩,
+  ⟨16704,16704,1,0⟩,
+  ⟨16768,16768,1,0⟩,
+  ⟨16768,16768,1,0⟩,
+  ⟨16768,16768,1,0⟩,
+  ⟨16768,16768,1,0⟩,
+  ⟨17536,17536,1,0⟩,
+  ⟨17792,17792,1,0⟩,
+  ⟨17792,17792,2,0⟩,
+  ⟨17792,17792,2,0⟩,
+  ⟨17920,17920,1,2⟩,
+  ⟨17920,17920,1,0⟩,
+  ⟨18048,18048,1,0⟩,
+  ⟨18048,18048,1,0⟩,
+  ⟨18496,18496,1,0⟩,
+  ⟨18496,18496,2,0⟩,
+  ⟨23488,18496,0,0⟩,
+  ⟨18624,18624,1,0⟩,
+  ⟨18688,18688,1,0⟩,
+  ⟨18752,18752,1,0⟩,
+  ⟨18752,18752,1,0⟩,
+  ⟨18752,18752,1,0⟩,
+  ⟨18880,18880,1,1⟩,
+  ⟨18880,18880,1,1⟩,
+  ⟨39808,18880,0,0⟩,
+  ⟨39808,18944,0,0⟩,
+  ⟨39808,19008,0,0⟩,
+  ⟨39808,19136,0,0⟩,
+  ⟨19200,19200,1,0⟩,
+  ⟨19264,19200,0,0⟩,
+  ⟨19264,19264,1,0⟩,
+  ⟨39808,19584,0,0⟩,
+  ⟨19648,19648,1,0⟩,
+  ⟨39808,19648,0,0⟩,
+  ⟨16192,19712,0,0⟩,
+  ⟨19712,19712,1,0⟩,
+  ⟨19712,19712,1,0⟩,
+  ⟨19776,19712,0,0⟩,
+  ⟨16192,19840,0,0⟩,
+  ⟨20672,20672,1,0⟩,
+  ⟨20672,20672,1,0⟩,
+  ⟨20736,20736,1,0⟩,
+  ⟨20736,20736,1,0⟩,
+  ⟨39808,21248,0,0⟩,
+  ⟨21568,21568,1,0⟩,
+  ⟨21568,21568,1,0⟩,
+  ⟨21760,21760,1,0⟩,
+  ⟨21888,21888,1,0⟩,
+  ⟨21888,21888,1,0⟩,
+  ⟨21952,21952,1,0⟩,
+  ⟨21952,21952,1,0⟩,
+  ⟨22144,22144,1,0⟩,
+  ⟨22336,22208,0,0⟩,
+  ⟨22400,22208,0,0⟩,
+  ⟨22336,22272,0,0⟩,
+  ⟨22912,22912,1,0⟩,
+  ⟨22976,22976,1,2⟩,
+  ⟨23296,23296,1,0⟩,
+  ⟨23296,23296,2,0⟩,
+  ⟨23488,23296,0,0⟩,
+  ⟨23488,23424,0,0⟩,
+  ⟨23808,23808,1,0⟩,
+  ⟨23872,23872,1,0⟩,
+  ⟨23872,23872,1,0⟩,
+  ⟨24000,23936,0,0⟩,
+  ⟨24000,23936,0,0⟩,
+  ⟨24000,23936,0,0⟩,
+  ⟨24384,23936,0,0⟩,
+  ⟨39808,23936,0,0⟩,
+  ⟨24192,24000,0,0⟩,
+  ⟨39808,24000,1,0⟩,
+  ⟨39808,24000,2,0⟩,
+  ⟨39808,24000,3,0⟩,
+  ⟨24192,24128,0,0⟩,
+  ⟨24384,24128,0,0⟩,
+  ⟨24384,24384,1,0⟩,
+  ⟨24896,24448,0,0⟩,
+  ⟨24960,24448,0,0⟩,
+  ⟨24576,24576,1,0⟩,
+  ⟨24832,24576,0,0⟩,
+  ⟨24896,24576,0,0⟩,
+  ⟨24640,24640,1,0⟩,
+  ⟨24832,24640,0,0⟩,
+  ⟨24896,24640,0,0⟩,
+  ⟨24704,24704,1,0⟩,
+  ⟨24768,24768,1,0⟩,
+  ⟨24832,24832,1,0⟩,
+  ⟨24832,24832,1,0⟩,
+  ⟨24896,24832,0,0⟩,
+  ⟨24960,24960,1,0⟩,
+  ⟨25088,25088,1,0⟩,
+  ⟨25088,25088,1,0⟩,
+  ⟨25152,25088,1,0⟩,
+  ⟨25152,25152,1,0⟩,
+  ⟨25280,25280,1,0⟩,
+  ⟨25280,25280,1,0⟩,
+  ⟨25472,25472,1,0⟩,
+  ⟨39808,25472,1,0⟩,
+  ⟨25728,25728,1,1⟩,
+  ⟨25920,25792,0,0⟩,
+  ⟨26048,26048,1,0⟩,
+  ⟨39808,26048,0,0⟩,
+  ⟨26240,26112,0,0⟩,
+  ⟨26240,26176,0,0⟩,
+  ⟨26240,26240,1,0⟩,
+  ⟨26304,26304,1,0⟩,
+  ⟨26304,26304,2,0⟩,
+  ⟨26368,26368,1,0⟩,
+  ⟨26368,26368,2,0⟩,
+  ⟨26624,26496,0,0⟩,
+  ⟨26624,26496,0,0⟩,
+  ⟨27072,26496,0,0⟩,
+  ⟨26624,26560,0,0⟩,
+  ⟨26624,26560,0,0⟩,
+  ⟨39808,26560,0,0⟩,
+  ⟨39808,26688,0,0⟩,
+  ⟨26816,26816,1,0⟩,
+  ⟨26944,26816,0,0⟩,
+  ⟨26944,26880,0,0⟩,
+  ⟨27008,27008,1,0⟩,
+  ⟨27072,27008,0,0⟩,
+  ⟨27136,27136,1,0⟩,
+  ⟨27136,27136,1,0⟩,
+  ⟨27200,27200,1,0⟩,
+  ⟨27264,27264,1,0⟩,
+  ⟨27392,27392,1,0⟩,
+  ⟨27392,27392,1,0⟩,
+  ⟨27584,27392,0,0⟩,
+  ⟨27456,27456,1,0⟩,
+  ⟨27456,27456,1,0⟩,
+  ⟨27456,27456,1,0⟩,
+  ⟨27520,27456,1,0⟩,
+  ⟨27584,27456,0,0⟩,
+  ⟨27712,27712,1,0⟩,
+  ⟨27712,27712,1,0⟩,
+  ⟨27776,27712,0,0⟩,
+  ⟨28160,27712,0,0⟩,
+  ⟨28224,27712,0,0⟩,
+  ⟨28224,27712,0,0⟩,
+  ⟨27776,27776,1,0⟩,
+  ⟨27776,27776,2,0⟩,
+  ⟨27840,27776,0,0⟩,
+  ⟨28160,27776,0,0⟩,
+  ⟨28224,27776,0,0⟩,
+  ⟨28288,27776,0,0⟩,
+  ⟨28160,27904,0,0⟩,
+  ⟨28224,27904,0,0⟩,
+  ⟨28288,27904,0,0⟩,
+  ⟨27968,27968,1,0⟩,
+  ⟨28160,28032,0,0⟩,
+  ⟨28096,28096,1,0⟩,
+  ⟨28096,28096,1,0⟩,
+  ⟨28224,28096,0,0⟩,
+  ⟨28288,28096,0,0⟩,
+  ⟨39808,28224,0,0⟩,
+  ⟨28352,28352,1,0⟩,
+  ⟨28480,28352,0,0⟩,
+  ⟨28416,28416,1,0⟩,
+  ⟨28480,28416,0,0⟩,
+  ⟨28544,28544,1,0⟩,
+  ⟨28544,28544,1,0⟩,
+  ⟨28544,28544,1,0⟩,
+  ⟨29184,28544,0,0⟩,
+  ⟨28608,28608,1,0⟩,
+  ⟨28608,28608,1,0⟩,
+  ⟨28672,28672,1,2⟩,
+  ⟨28736,28736,1,0⟩,
+  ⟨8768,28800,0,0⟩,
+  ⟨29184,28800,0,0⟩,
+  ⟨8768,28864,0,0⟩,
+  ⟨8768,28928,0,0⟩,
+  ⟨28928,28928,1,0⟩,
+  ⟨28992,28992,1,0⟩,
+  ⟨29056,29056,1,0⟩,
+  ⟨29056,29056,2,0⟩,
+  ⟨29120,29120,1,0⟩,
+  ⟨29184,29120,0,0⟩,
+  ⟨39808,29248,0,0⟩,
+  ⟨29312,29312,1,0⟩,
+  ⟨29440,29312,1,0⟩,
+  ⟨29440,29376,0,0⟩,
+  ⟨29440,29440,1,0⟩,
+  ⟨29632,29632,1,0⟩,
+  ⟨29760,29632,2,0⟩,
+  ⟨29696,29696,1,1⟩,
+  ⟨29696,29696,1,2⟩,
+  ⟨29760,29696,0,0⟩,
+  ⟨29760,29760,1,0⟩,
+  ⟨29824,29824,1,0⟩,
+  ⟨29824,29824,1,0⟩,
+  ⟨29824,29824,1,0⟩,
+  ⟨29824,29824,1,0⟩,
+  ⟨30080,29824,0,0⟩,
+  ⟨29888,29888,1,0⟩,
+  ⟨29888,29888,1,0⟩,
+  ⟨30144,29888,0,0⟩,
+  ⟨29952,29952,1,0⟩,
+  ⟨30016,30016,1,0⟩,
+  ⟨30080,30016,0,0⟩,
+  ⟨30144,30080,0,0⟩,
+  ⟨30144,30144,1,0⟩,
+  ⟨30144,30144,1,0⟩,
+  ⟨30272,30272,1,0⟩,
+  ⟨30272,30272,1,0⟩,
+  ⟨30272,30272,1,0⟩,
+  ⟨30272,30272,4,0⟩,
+  ⟨30272,30272,1,0⟩,
+  ⟨30272,30272,1,0⟩,
+  ⟨30272,30272,1,0⟩,
+  ⟨30272,30272,1,0⟩,
+  ⟨30272,30272,1,0⟩,
+  ⟨30272,30272,4,0⟩,
+  ⟨30272,30272,4,0⟩,
+  ⟨30272,30272,1,0⟩,
+  ⟨30272,30272,1,0⟩,
+  ⟨39808,30272,4,0⟩,
+  ⟨30400,30336,0,0⟩,
+  ⟨30400,30400,1,0⟩,
+  ⟨30592,30464,0,0⟩,
+  ⟨30720,30464,0,0⟩,
+  ⟨30784,30464,0,0⟩,
+  ⟨30528,30528,1,5⟩,
+  ⟨30528,30528,1,6⟩,
+  ⟨30592,30528,1,6⟩,
+  ⟨30656,30656,1,0⟩,
+  ⟨30656,30656,1,0⟩,
+  ⟨30656,30656,1,0⟩,
+  ⟨30656,30656,2,1⟩,
+  ⟨30720,30656,0,0⟩,
+  ⟨30784,30656,0,0⟩,
+  ⟨30848,30656,2,0⟩,
+  ⟨30784,30784,1,0⟩,
+  ⟨30976,30784,0,0⟩,
+  ⟨31360,30784,0,0⟩,
+  ⟨32640,30784,0,0⟩,
+  ⟨33280,30784,0,0⟩,
+  ⟨33664,30784,0,0⟩,
+  ⟨30848,30848,1,0⟩,
+  ⟨30976,30848,0,0⟩,
+  ⟨31040,30848,0,0⟩,
+  ⟨30912,30912,1,0⟩,
+  ⟨30976,30912,0,0⟩,
+  ⟨31040,30912,0,0⟩,
+  ⟨31168,31104,0,0⟩,
+  ⟨31232,31104,0,0⟩,
+  ⟨31296,31104,0,0⟩,
+  ⟨31360,31104,0,0⟩,
+  ⟨31424,31104,0,0⟩,
+  ⟨31424,31232,0,0⟩,
+  ⟨31360,31296,0,0⟩,
+  ⟨31424,31296,0,0⟩,
+  ⟨31424,31424,1,0⟩,
+  ⟨31616,31488,0,0⟩,
+  ⟨32640,31488,0,0⟩,
+  ⟨31616,31552,0,0⟩,
+  ⟨32192,32192,1,0⟩,
+  ⟨32192,32192,1,0⟩,
+  ⟨32640,32576,0,0⟩,
+  ⟨32640,32576,0,2⟩,
+  ⟨32768,32704,0,3⟩,
+  ⟨32832,32704,0,0⟩,
+  ⟨32832,32768,0,0⟩,
+  ⟨33088,32768,0,0⟩,
+  ⟨33152,33024,0,0⟩,
+  ⟨33280,33280,1,0⟩,
+  ⟨33344,33344,1,0⟩,
+  ⟨33664,33344,0,0⟩,
+  ⟨33664,33600,0,0⟩,
+  ⟨33792,33792,1,0⟩,
+  ⟨33984,33984,1,0⟩,
+  ⟨34048,34048,1,0⟩,
+  ⟨34432,34368,0,0⟩,
+  ⟨34496,34496,1,0⟩,
+  ⟨34816,34688,0,0⟩,
+  ⟨34880,34688,0,0⟩,
+  ⟨34880,34688,0,0⟩,
+  ⟨34944,34688,0,0⟩,
+  ⟨35776,34688,0,0⟩,
+  ⟨35840,34688,0,0⟩,
+  ⟨34752,34752,1,0⟩,
+  ⟨34816,34752,0,0⟩,
+  ⟨34880,34752,0,0⟩,
+  ⟨34880,34752,0,0⟩,
+  ⟨34944,34752,0,0⟩,
+  ⟨35776,34752,0,0⟩,
+  ⟨35840,34752,0,0⟩,
+  ⟨34944,34944,1,0⟩,
+  ⟨35648,35008,0,0⟩,
+  ⟨35392,35392,1,0⟩,
+  ⟨35456,35392,1,0⟩,
+  ⟨35648,35392,0,0⟩,
+  ⟨35456,35456,1,0⟩,
+  ⟨35584,35584,1,3⟩,
+  ⟨35648,35584,0,0⟩,
+  ⟨35968,35968,1,0⟩,
+  ⟨36416,36416,1,0⟩,
+  ⟨36736,36736,1,0⟩,
+  ⟨36800,36800,1,0⟩,
+  ⟨36800,36800,1,0⟩,
+  ⟨36864,36864,1,0⟩,
+  ⟨36864,36864,1,0⟩,
+  ⟨36928,36928,1,0⟩,
+  ⟨36928,36928,1,0⟩,
+  ⟨36928,36928,1,0⟩,
+  ⟨36992,36992,1,0⟩,
+  ⟨36992,36992,1,0⟩,
+  ⟨36992,36992,1,0⟩,
+  ⟨37056,37056,1,0⟩,
+  ⟨37120,37056,0,0⟩,
+  ⟨37120,37120,1,0⟩,
+  ⟨37376,37376,1,0⟩,
+  ⟨37376,37376,1,0⟩,
+  ⟨37632,37504,0,0⟩,
+  ⟨37632,37568,0,0⟩,
+  ⟨37632,37632,1,0⟩,
+  ⟨37696,37696,1,0⟩,
+  ⟨37696,37696,1,0⟩,
+  ⟨37760,37760,1,0⟩,
+  ⟨37760,37760,1,0⟩,
+  ⟨37952,37824,0,0⟩,
+  ⟨37888,37888,1,0⟩,
+  ⟨38144,38016,0,0⟩,
+  ⟨38144,38080,0,0⟩,
+  ⟨38208,38208,1,0⟩,
+  ⟨39808,38272,0,0⟩,
+  ⟨39808,38336,0,0⟩,
+  ⟨39808,38400,0,0⟩,
+  ⟨39808,38464,0,0⟩,
+  ⟨39808,38592,0,0⟩,
+  ⟨39808,38656,0,0⟩,
+  ⟨39808,38720,0,0⟩,
+  ⟨38784,38784,1,0⟩,
+  ⟨39808,38784,2,0⟩,
+  ⟨39808,38784,1,0⟩,
+  ⟨38848,38848,1,0⟩,
+  ⟨38848,38848,1,0⟩,
+  ⟨39808,38848,2,0⟩,
+  ⟨39808,38848,1,1⟩,
+  ⟨39808,38848,1,2⟩,
+  ⟨39808,38848,1,3⟩,
+  ⟨39808,38912,0,0⟩,
+  ⟨38976,38976,1,0⟩,
+  ⟨39808,38976,1,1⟩,
+  ⟨39808,38976,2,1⟩,
+  ⟨39808,38976,1,2⟩,
+  ⟨39808,38976,2,2⟩,
+  ⟨39808,38976,1,3⟩,
+  ⟨39808,38976,2,3⟩,
+  ⟨39040,39040,1,0⟩,
+  ⟨39808,39040,1,1⟩,
+  ⟨39808,39040,2,1⟩,
+  ⟨39808,39040,1,2⟩,
+  ⟨39808,39040,2,2⟩,
+  ⟨39808,39040,1,3⟩,
+  ⟨39808,39040,2,3⟩,
+  ⟨39232,39232,1,0⟩,
+  ⟨39808,39808,1,3⟩,
+  ⟨39808,39808,1,8⟩,
+  ⟨39808,39808,1,12⟩,
+  ⟨39808,39808,1,13⟩,
+  ⟨39808,39808,1,14⟩,
+  ⟨39808,39808,1,15⟩,
+  ⟨39808,39808,1,16⟩,
+  ⟨39808,39808,1,17⟩,
+  ⟨39808,39808,1,18⟩,
+  ⟨39808,39808,1,19⟩,
+  ⟨39808,39808,1,20⟩,
+  ⟨39808,39808,1,21⟩,
+  ⟨39808,39808,1,23⟩,
+  ⟨39808,39808,1,24⟩,
+  ⟨39808,39808,1,25⟩,
+  ⟨39808,39808,1,26⟩,
+  ⟨39808,39808,1,27⟩,
+  ⟨39808,39808,1,54⟩,
+  ⟨39808,39808,1,81⟩
+]
+
+def mkStruckKeysAug2026 : List Nat := [15360, 15424]
+def mkPartialKeysAug2026 : List Nat := [15168]
+def mkConditionalKeysAug2026 : List Nat := [14080]
 
 -- =============================================================================
--- 5 Kernel-Computed L1 Structural Theorems (Strictly Zero Axioms!)
+-- 5 Kernel-Computed UltraL1 Theorems (Strictly Zero Axioms!)
 -- =============================================================================
 
-/-- Theorem L1-1 (Enacted UU 1/2023 Article Count & Appendix Baseline):
-    Verifies all 624 keys resolve in `lookup2023` and carry 0 dangling Lampiran self-references. -/
+/-- Theorem L1-1 (Enacted UU 1/2023 Article Count, Sort Invariant & Appendix Baseline). -/
 theorem enacted_2023_counts :
-    allKeys2023.length = 624 ∧
-    (allKeys2023.all (fun k => (lookup2023 k).isSome)) = true ∧
-    collectLampiranFaults 0 lookup2023 allKeys2023 = [] := by
-  decide
+    provs2023.length = 624 ∧
+    isSortedProvs provs2023 = true ∧
+    isSortedEdges edges2023 = true ∧
+    collectLampiranFaults 0 provs2023 = [] := by
+  decide +kernel
 
-/-- Theorem L1-2 (Full-Graph Scan of Enacted UU 1/2023 Cross-References):
-    Validating ALL 661 internal edges against ALL 624 provisions inside Lean's kernel
-    discovers EXACTLY 3 dangling references — all inside Pasal 622(18) pointing to nonexistent
-    Pasal 375 huruf b (code 2), huruf a (code 1), and huruf b (code 2). -/
+/-- Theorem L1-2 (Full-Graph O(V + E) Scan of Enacted UU 1/2023 Cross-References):
+    Validating ALL 661 internal edges finds EXACTLY 3 dangling references —
+    all inside Pasal 622(18) pointing to nonexistent Pasal 375 huruf b (2) and huruf a (1). -/
 theorem enacted_2023_pasal622_18_dangling_hurufs :
-    findDanglingEdges lookup2023 edges2023 = [
-      { src := { num := 622, suffix := 0 }, tgt := { num := 375, suffix := 0 }, tgtAyat := 0, tgtHuruf := 2 },
-      { src := { num := 622, suffix := 0 }, tgt := { num := 375, suffix := 0 }, tgtAyat := 0, tgtHuruf := 1 },
-      { src := { num := 622, suffix := 0 }, tgt := { num := 375, suffix := 0 }, tgtAyat := 0, tgtHuruf := 2 }
+    validateSortedJoin provs2023 edges2023 = [
+      (⟨39808, 24000, 0, 2⟩, .missingHuruf),
+      (⟨39808, 24000, 0, 1⟩, .missingHuruf),
+      (⟨39808, 24000, 0, 2⟩, .missingHuruf)
     ] := by
-  decide
+  decide +kernel
 
 /-- Theorem L1-3 (UU 1/2026 Patch Algebra & Full-Graph Repair):
-    Applying all 51 structural ops of UU 1/2026 Pasal VII (48 amend + insert 599A - delete 615/616)
-    inside Lean's kernel produces 623 living provisions AND resolves ALL 669 post-2026
-    internal cross-references with 0 dangling edges. -/
+    Applying all 51 structural ops produces 623 living provisions (deleting 615 & 616)
+    and resolves ALL 669 post-2026 internal edges with 0 dangling references. -/
 theorem bill_linter_uu_1_2026_fixes_pasal622_18 :
-    (applyPatchKeys allKeys2023 patchKeyOpsUU1_2026).length = 623 ∧
-    ((applyPatchKeys allKeys2023 patchKeyOpsUU1_2026).all (fun k => (lookupPost2026 k).isSome)) = true ∧
-    (lookupPost2026 { num := 615, suffix := 0 }).isNone = true ∧
-    (lookupPost2026 { num := 616, suffix := 0 }).isNone = true ∧
-    findDanglingEdges lookupPost2026 edgesPost2026 = [] := by
-  decide
+    provsPost2026.length = 623 ∧
+    isSortedProvs provsPost2026 = true ∧
+    isSortedEdges edgesPost2026 = true ∧
+    hasKey provsPost2026 39360 = false ∧
+    hasKey provsPost2026 39424 = false ∧
+    validateSortedJoin provsPost2026 edgesPost2026 = [] := by
+  decide +kernel
 
 /-- Theorem L1-4 (UU 1/2026 Bill-Linter Regression Discovery):
-    Scanning all 623 post-patch provisions inside Lean's kernel discovers that UU 1/2026 Angka 10
-    introduces exactly 1 dangling cross-statute appendix self-reference: Pasal 82 -> Lampiran III
-    (while UU 1/2023 itself has 0 Lampiran). -/
+    UU 1/2026 Angka 10 introduces exactly 1 dangling cross-statute appendix self-reference:
+    Pasal 82 -> Lampiran III (bitmask 8 = 1 <<< 3), while UU 1/2023 has 0 Lampiran. -/
 theorem bill_linter_uu_1_2026_introduces_pasal82_lampiran_fault :
-    collectLampiranFaults 0 lookup2023 allKeys2023 = [] ∧
-    collectLampiranFaults 0 lookupPost2026 (applyPatchKeys allKeys2023 patchKeyOpsUU1_2026) = [(82, 3)] := by
-  decide
+    collectLampiranFaults 0 provs2023 = [] ∧
+    collectLampiranFaults 0 provsPost2026 = [(5248, 8)] := by
+  decide +kernel
 
 /-- Theorem L1-5 (Living-Law Constitutional Court Overlay Over Full Post-2026 Edge Graph):
-    Filtering ALL 669 post-2026 internal edges against the August 2026 MK PUU
-    invalidations (Pasal 240, 241 struck; Pasal 237 huruf c struck) proves that exactly 1 internal
-    KUHP pointer (Pasal 622 -> Pasal 237) now targets a partially invalidated provision. -/
+    Pasal 240 & 241 struck; Pasal 237(c) struck; Pasal 220(1) conditional.
+    Exactly 1 internal KUHP pointer (Pasal 622 -> Pasal 237) targets an invalidated provision. -/
+def mkInvalidatedKeysSortedAug2026 : List Nat := [15168, 15360, 15424]
+
 theorem living_law_mk_aug_2026_overlay :
-    mkStruckKeysAug2026 = [{ num := 240, suffix := 0 }, { num := 241, suffix := 0 }] ∧
-    mkPartialKeysAug2026 = [{ num := 237, suffix := 0 }] ∧
-    mkConditionalKeysAug2026 = [{ num := 220, suffix := 0 }] ∧
-    findMkAffectedEdges edgesPost2026 (mkStruckKeysAug2026 ++ mkPartialKeysAug2026) = [
-      { src := { num := 622, suffix := 0 }, tgt := { num := 237, suffix := 0 }, tgtAyat := 0, tgtHuruf := 0 }
+    mkStruckKeysAug2026 = [15360, 15424] ∧
+    mkPartialKeysAug2026 = [15168] ∧
+    mkConditionalKeysAug2026 = [14080] ∧
+    findMkAffected mkInvalidatedKeysSortedAug2026 edgesPost2026 = [
+      ⟨39808, 15168, 0, 0⟩
     ] := by
-  decide
+  decide +kernel
 
 #print axioms enacted_2023_counts
 #print axioms enacted_2023_pasal622_18_dangling_hurufs

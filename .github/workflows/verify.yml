@@ -17,21 +17,31 @@ jobs:
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
           "$HOME/.elan/bin/elan" toolchain install "$(cat lean-toolchain)"
 
-      - name: Build and verify axioms
+      - name: Build and verify axioms (KUHP, 44 theorems)
         run: |
           set -euo pipefail
           lake build 2>&1 | tee build.log
-          if grep -qE "sorryAx|declaration uses 'sorry'" build.log; then
-            echo "ERROR: sorryAx detected in Lean build output"
-            exit 1
-          fi
-          if grep -E "depends on axioms:" build.log | grep -vE "^[^[]*\[((propext|Classical\.choice|Quot\.sound)(, )?)+\]$"; then
-            echo "ERROR: non-standard axiom detected"
-            exit 1
-          fi
-          COUNT=$(grep -cE "does not depend on any axioms|depends on axioms:" build.log || true)
-          echo "Verified axiom reports: $COUNT"
-          test "$COUNT" -ge 44
+          python3 - <<'PY'
+          import pathlib, re
+          log = pathlib.Path("build.log").read_text(encoding="utf-8")
+          if "sorryAx" in log or "declaration uses 'sorry'" in log:
+              raise SystemExit("ERROR: sorryAx detected in Lean build output")
+          allowed = {"propext", "Classical.choice", "Quot.sound"}
+          zero = len(re.findall(r"does not depend on any axioms", log))
+          deps = re.findall(r"depends on axioms:\s*\[([^\]]+)\]", log, re.S)
+          for d in deps:
+              parts = {p.strip() for p in d.split(",") if p.strip()}
+              bad = parts - allowed
+              if bad:
+                  raise SystemExit(f"ERROR: non-standard axiom(s) detected: {bad}")
+          total = zero + len(deps)
+          print(f"Verified axiom reports: {total} ({zero} pure zero-axiom + {len(deps)} std-axiom)")
+          if total < 44:
+              raise SystemExit(f"ERROR: expected >= 44 verified theorems, got {total}")
+          PY
 
       - name: Run leanchecker kernel check
-        run: lake env leanchecker IndonesiaLaw
+        run: |
+          set -euo pipefail
+          ulimit -s 65536 || ulimit -s unlimited || true
+          lake env leanchecker IndonesiaLaw
