@@ -1,4 +1,4 @@
-# Indonesia’s Criminal Code in Lean 4
+# Indonesia’s Criminal Code (KUHP) in Lean 4
 
 [**Bahasa Indonesia**](README.id.md) · [Read the article](https://pasal.id/en/riset/verifikasi-formal-kuhp) · [All 45 findings](FINDINGS.md) · [Build status](https://github.com/Aturio/indonesia-law-lean/actions/workflows/verify.yml)
 
@@ -21,7 +21,9 @@ At [Pasal.id](https://pasal.id), we translated parts of Indonesia’s Criminal C
 
 [Online gambling](https://pasal.id/en/riset/verifikasi-formal-kuhp?finding=KUHP-LR-622-ITE-JUDI-ONLINE) shows why we read different versions of the same law. Article 45(3) of the Electronic Information and Transactions Law covered [defamation in 2016](https://pasal.id/peraturan/uu/uu-no-19-tahun-2016#pasal-45) and [gambling content in 2024](https://pasal.id/peraturan/uu/uu-no-1-tahun-2024#pasal-45). In 2026, [Article 622](https://pasal.id/peraturan/uu/uu-no-1-tahun-2023#pasal-622) repealed the provision at that number. We gave Lean the meaning of that paragraph in each version. [Lean checks which penalty the repeal removes in our model](https://github.com/Aturio/indonesia-law-lean/blob/daf25dee03db5901ff970279a321c53bc31aa5a5/IndonesiaLaw/KUHP/L3AuditFindings.lean#L457-L485). The proof cannot tell us what lawmakers intended.
 
-## What we checked in the 2026 study
+## What did we check in the KUHP?
+
+This repository covers the [45 findings](FINDINGS.md) from our study of the KUHP (Law 1/2023 as amended by Law 1/2026). We cite other laws and court rulings where they help explain a KUHP finding.
 
 - **36 findings** include a calculation or rule checked in Lean. The repository contains **44 proofs**. A proof can support several findings or just one part of a finding.
 - For the **other 9 findings**, we checked the official texts directly. The [index](FINDINGS.md) shows the evidence for each finding.
@@ -57,7 +59,7 @@ LEAN
 
 The [six optional Z3 checks](smt2/) run separately from Lean. See the [verification workflow](.github/workflows/verify.yml) for the build and kernel checks.
 
-## Laws and rulings
+## Sources for the KUHP findings
 
 [UU 1/2023](https://pasal.id/peraturan/uu/uu-no-1-tahun-2023) · [UU 1/2026](https://pasal.id/peraturan/uu/uu-no-1-tahun-2026) · [UU ITE, 2024](https://pasal.id/peraturan/uu/uu-no-1-tahun-2024)
 

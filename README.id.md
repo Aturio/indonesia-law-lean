@@ -21,7 +21,9 @@ Di [Pasal.id](https://pasal.id), kami menulis ulang sebagian aturan KUHP dalam b
 
 Untuk [temuan soal judi online](https://pasal.id/riset/verifikasi-formal-kuhp?finding=KUHP-LR-622-ITE-JUDI-ONLINE), kami baca dua versi UU ITE. Pada 2016, Pasal 45 ayat (3) mengatur [pencemaran nama baik](https://pasal.id/peraturan/uu/uu-no-19-tahun-2016#pasal-45). Pada 2024, nomor yang sama mengatur [konten judi](https://pasal.id/peraturan/uu/uu-no-1-tahun-2024#pasal-45). Nah, pada 2026, [Pasal 622 KUHP](https://pasal.id/peraturan/uu/uu-no-1-tahun-2023#pasal-622) mencabut ayat dengan nomor itu. Kami masukkan arti ayat itu di setiap versi ke Lean, lalu [cek sanksi mana yang ikut tercabut](https://github.com/Aturio/indonesia-law-lean/blob/daf25dee03db5901ff970279a321c53bc31aa5a5/IndonesiaLaw/KUHP/L3AuditFindings.lean#L457-L485). Maksud pembuat undang-undang tak bisa disimpulkan dari hitungan ini.
 
-## Apa yang kami cek dalam riset tahun 2026?
+## Apa saja yang kami cek di KUHP?
+
+Di sini kamu bisa melihat bukti untuk [45 temuan](FINDINGS.md) dari riset kami tentang KUHP (UU 1/2023 setelah perubahan lewat UU 1/2026). Kami juga mengutip undang-undang lain dan putusan pengadilan kalau itu membantu menjelaskan temuan di KUHP.
 
 - **36 temuan** punya hitungan atau aturan yang kami cek dengan Lean. Ada **44 pembuktian**. Satu pembuktian bisa dipakai di beberapa temuan atau hanya menjawab sebagian dari satu temuan.
 - **9 temuan** lainnya kami cek langsung di naskah resmi. [Daftar lengkap](FINDINGS.md) menunjukkan bukti untuk tiap temuan.
@@ -57,7 +59,7 @@ LEAN
 
 Ada juga [enam pemeriksaan dengan Z3](smt2/) yang bisa dijalankan terpisah. Lihat [langkah pemeriksaan di GitHub](.github/workflows/verify.yml) untuk detail teknis.
 
-## Undang-undang dan putusan
+## Sumber untuk temuan KUHP
 
 [UU 1/2023](https://pasal.id/peraturan/uu/uu-no-1-tahun-2023) · [UU 1/2026](https://pasal.id/peraturan/uu/uu-no-1-tahun-2026) · [UU ITE, 2024](https://pasal.id/peraturan/uu/uu-no-1-tahun-2024)
 
